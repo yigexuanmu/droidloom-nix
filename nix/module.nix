@@ -60,6 +60,8 @@ let
     zstd
     android-tools
     systemd
+    # The supervisor's development mode loads modules for the cell.
+    kmod
   ];
 
   # Cell specification template for the x86_64 desktop profile. The aarch64
@@ -161,32 +163,23 @@ let
   # Symlinks under /usr/bin for the absolute paths the compiled binaries
   # reference. Each entry cites the referencing code. These are created
   # through tmpfiles (declarative); the Droidloom source is not modified.
+  #
+  # Everything else Droidloom runs is invoked by bare name and resolved from
+  # the daemon's PATH (daemonPath) or from the user units' PATH below.
   usrBinCompatRules = [
-    # runtime/droidloom-supervisor/src/{ui_mode,games_driver,apk,diagnostics}.rs
-    # invoke /usr/bin/timeout and /usr/bin/nsenter to run Android commands
-    # inside the cell (droidloomctl logs, crashes, install, games driver).
-    "L+ /usr/bin/timeout - - - - ${pkgs.coreutils}/bin/timeout"
-    "L+ /usr/bin/nsenter - - - - ${pkgs.util-linux}/bin/nsenter"
-    # runtime/droidloom-supervisor/src/adb.rs: the ADB bridge binary and the
-    # `env -i` / systemd-run pair that starts the user's adb server.
-    "L+ /usr/bin/adb - - - - ${pkgs.android-tools}/bin/adb"
-    "L+ /usr/bin/systemd-run - - - - ${pkgs.systemd}/bin/systemd-run"
+    # runtime/droidloom-supervisor/src/adb.rs starts the user's ADB server as
+    # `/usr/bin/env -i PATH=/usr/bin:/bin:/run/current-system/sw/bin ... adb
+    # start-server` through systemd-run, and the ADB bridge itself is looked
+    # up in that same fixed PATH. Both programs are found there, never in the
+    # daemon's PATH, so both need a link.
     "L+ /usr/bin/env - - - - ${pkgs.coreutils}/bin/env"
-    # runtime/droidloom-package-support/src/main.rs: user/account lookups and
-    # the pkexec escalation of the helper (kept usable for manual setup).
-    "L+ /usr/bin/getent - - - - ${pkgs.glibc}/bin/getent"
-    "L+ /usr/bin/pkexec - - - - ${config.security.wrapperDir}/pkexec"
-    "L+ /usr/bin/runuser - - - - ${pkgs.util-linux}/bin/runuser"
-    "L+ /usr/bin/systemctl - - - - /run/current-system/sw/bin/systemctl"
-    # droidloom-applications writes XDG desktop entries whose Exec and
-    # TryExec call /usr/bin/droidloomctl (the pacman package installs the
-    # binary there). Launchers that honor TryExec (fuzzel) hide every
-    # Droidloom entry while the link is missing, and the ones that do not
-    # (noctalia) fail to launch.
+    "L+ /usr/bin/adb - - - - ${pkgs.android-tools}/bin/adb"
+    # runtime/droidloom-applications/src/lib.rs writes XDG desktop entries
+    # whose Exec and TryExec call /usr/bin/droidloomctl (the pacman package
+    # installs the binary there). Launchers that honor TryExec (fuzzel) hide
+    # every Droidloom entry while the link is missing, and the ones that do
+    # not (noctalia) fail to launch.
     "L+ /usr/bin/droidloomctl - - - - ${droidloom}/bin/droidloomctl"
-    # tools/droidloom-translation-bench/src/main.rs terminates benchmark
-    # workloads with /usr/bin/kill.
-    "L+ /usr/bin/kill - - - - ${pkgs.util-linux}/bin/kill"
   ];
 
   userSessionUnits = {
@@ -197,8 +190,15 @@ let
       description = "Droidloom Android application runtime";
       documentation = [ "https://github.com/denialwm/droidloom" ];
       partOf = [ "graphical-session.target" ];
+      # A rebuild must not restart the presenter under a running cell (the
+      # Android session goes with it). Upstream's NixOS module does the same:
+      # an update applies at Droidloom's next start.
+      restartIfChanged = false;
       after = [
-        "graphical-session-pre.target"
+        # Release 60 orders the presenter after the session target instead of
+        # graphical-session-pre.target, so a late session (a compositor that
+        # starts after the target) still gets Droidloom's sockets first.
+        "graphical-session.target"
         "droidloom-audio.socket"
         "droidloom-gpu.socket"
         "droidloom-devices.socket"
@@ -211,13 +211,27 @@ let
         "droidloom-recovery.service"
       ];
       wantedBy = lib.optionals cfg.autoStart [ "graphical-session.target" ];
-      unitConfig.ConditionPathExists = "/etc/droidloom/cell.json";
+      unitConfig = {
+        ConditionPathExists = "/etc/droidloom/cell.json";
+        # Android's windows need a Wayland compositor (upstream packaging/
+        # systemd/user/droidloom.service).
+        ConditionEnvironment = "!XDG_SESSION_TYPE=x11";
+      };
       environment = {
-        # Bare-name calls (systemctl) from droidloomctl must resolve.
+        # Bare-name calls from droidloomctl (`systemctl`, and `timeout`/
+        # `nsenter` on its diagnostics paths) must resolve here as well: the
+        # unit runs `droidloomctl start --cell` as ExecStartPost.
         # mkForce: nixos-unstable sets a default environment.PATH on user
         # services (nixos/modules/system/boot/systemd/user.nix); a plain
         # definition conflicts with it at the same priority.
-        PATH = lib.mkForce "/run/current-system/sw/bin";
+        PATH = lib.mkForce (
+          lib.makeBinPath [
+            pkgs.coreutils
+            pkgs.util-linux
+            pkgs.systemd
+          ]
+          + ":/run/current-system/sw/bin"
+        );
       };
       serviceConfig = {
         Type = "notify";
@@ -231,7 +245,9 @@ let
         ExecStart = "${droidloom}/bin/droidloom-wayland";
         ExecStartPost = "${droidloom}/bin/droidloomctl start --cell";
         ExecStopPost = [
-          "-${droidloom}/bin/droidloomctl stop --cell"
+          # The daemon owns cell teardown: stopping it drains the cell, so no
+          # separate `droidloomctl stop --cell` round trip (upstream unit
+          # comment: "signal it directly so busy RPCs can cancel").
           "/run/current-system/sw/bin/systemctl stop droidloomd.service"
         ];
         Restart = "on-failure";
@@ -308,7 +324,7 @@ let
     };
 
     droidloom-devices = {
-      description = "Droidloom device broker (haptics, camera, fingerprint, credentials, location)";
+      description = "Droidloom host haptics, camera, fingerprint, location and brightness broker";
       partOf = [ "droidloom.service" ];
       requires = [ "droidloom-devices.socket" ];
       serviceConfig = {
@@ -323,10 +339,13 @@ let
 
   userSessionSockets = {
     droidloom-audio = {
-      description = "Droidloom private Android audio endpoint";
+      description = "Droidloom private Android audio and media volume endpoints";
       partOf = [ "droidloom.service" ];
       socketConfig = {
-        ListenSequentialPacket = [ "%t/droidloom/audio.sock" ];
+        ListenSequentialPacket = [
+          "%t/droidloom/audio.sock"
+          "%t/droidloom/volume.sock"
+        ];
         SocketMode = "0666";
         DirectoryMode = "0700";
         RemoveOnStop = true;
@@ -345,7 +364,7 @@ let
     };
 
     droidloom-devices = {
-      description = "Droidloom private Android device endpoints";
+      description = "Droidloom private Android haptics, camera, fingerprint, credential, location and brightness endpoints";
       partOf = [ "droidloom.service" ];
       socketConfig = {
         ListenSequentialPacket = [
@@ -354,6 +373,7 @@ let
           "%t/droidloom/fingerprint.sock"
           "%t/droidloom/credential.sock"
           "%t/droidloom/location.sock"
+          "%t/droidloom/brightness.sock"
         ];
         SocketMode = "0666";
         DirectoryMode = "0700";
@@ -499,6 +519,11 @@ in
     # `droidloomctl start` workflow would not.
     environment.systemPackages = [ cfg.package ];
 
+    # The audio broker speaks PipeWire; upstream's NixOS module enables the
+    # service as well. mkDefault keeps an explicit choice (including
+    # disabling it) intact.
+    services.pipewire.enable = lib.mkDefault true;
+
     # The dma-heap backends allocate media buffers from the system DMA
     # heap (/dev/dma_heap/system). The heap device only appears once the
     # system_heap module is loaded (kernels commonly build it as a module
@@ -507,11 +532,18 @@ in
     boot.kernelModules = lib.mkIf
       (lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
       [ "system_heap" ];
-    services.udev.extraRules = lib.mkIf
-      (lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
+    services.udev.extraRules =
       ''
-        SUBSYSTEM=="dma_heap", KERNEL=="system", MODE="0660", GROUP="video"
-      '';
+        # Android's images and the APKs it extracts are loop devices; without
+        # this every file manager lists each of them as a drive (upstream
+        # packaging/arch/70-droidloom.rules).
+        SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="*/lib/droidloom/*|*.apex", ENV{UDISKS_IGNORE}="1"
+      ''
+      + lib.optionalString
+        (lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
+        ''
+          SUBSYSTEM=="dma_heap", KERNEL=="system", MODE="0660", GROUP="video"
+        '';
 
     assertions = [
       {
@@ -547,7 +579,7 @@ in
     warnings = lib.optional (
       !builtins.elem "video" (user.extraGroups or [ ])
     ) "services.droidloom: user '${cfg.user}' is not in the 'video' group; the Wayland presenter may not be able to open ${cfg.renderNode}."
-    ++ lib.optional (!cfg.enableUsrBinCompat) "services.droidloom: enableUsrBinCompat is disabled; droidloomctl install/logs/crashes and the ADB bridge will fail because the binaries reference /usr/bin paths at compile time.";
+    ++ lib.optional (!cfg.enableUsrBinCompat) "services.droidloom: enableUsrBinCompat is disabled; the ADB bridge (which looks up `env` and `adb` under /usr/bin) and the desktop entries (which call /usr/bin/droidloomctl) will not work.";
 
     environment.etc = {
       "droidloom/cell.json" = {
@@ -586,6 +618,10 @@ in
       after = [ "network.target" ];
       wantedBy = lib.mkDefault [ ];
       path = daemonPath;
+      # An update applies at Droidloom's next start: restarting the daemon
+      # tears down the cell and every Android application with it (upstream's
+      # NixOS module sets the same).
+      restartIfChanged = false;
       serviceConfig = {
         Type = "simple";
         ExecStart = "${droidloom}/bin/droidloomd --supervisor ${droidloom}/bin/droidloom-supervisor";

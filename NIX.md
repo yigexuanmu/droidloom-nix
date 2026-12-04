@@ -21,7 +21,11 @@ itself is.
 Every artifact is hash-pinned:
 
 - the pacman release packages in `nix/droidloom-packages.json` (regenerate
-  with `nix/update-prebuilt-hashes.sh`),
+  with `nix/update-prebuilt-hashes.sh`), each component at the version
+  Droidloom currently publishes for it — the image and runtime follow the
+  release, the base partitions stay at their last rebuild (Droidloom does
+  not republish them with every release, and upstream's own NixOS packaging
+  pins them the same way),
 - the three base partitions are re-verified inside the build against the
   hashes Droidloom publishes in its `base.json` manifest,
 - the upstream source tree is pinned by this repository's git history.
@@ -138,13 +142,23 @@ The system service `droidloomd.service` and the user session units mirror
   `droidloomd` — NixOS attaches its own accounting programs to the unit's
   cgroup by default, which breaks Android's netd BPF attaches; the upstream
   unit comment calls this out, and the module keeps the delegation,
-- socket-activated user endpoints for audio, GPU forwarding, and the device
-  broker (`audio.sock`, `gpu.sock`, `haptics.sock`, `camera.sock`,
-  `fingerprint.sock`, `credential.sock`, `location.sock`),
-- the crash-recovery unit with its 5-minute circuit breaker.
+- socket-activated user endpoints for audio and media volume, GPU
+  forwarding, and the device broker (`audio.sock`, `volume.sock`,
+  `gpu.sock`, `haptics.sock`, `camera.sock`, `fingerprint.sock`,
+  `credential.sock`, `location.sock`, `brightness.sock`),
+- `ConditionEnvironment = "!XDG_SESSION_TYPE=x11"` and
+  `After = graphical-session.target` on the presenter unit, as upstream
+  ships them since release 60,
+- the crash-recovery unit with its 5-minute circuit breaker,
+- `restartIfChanged = false` on `droidloomd` and the presenter, as upstream's
+  NixOS module sets it: a `nixos-rebuild switch` must not tear down a running
+  Android session. An update applies when Droidloom is stopped and started
+  again.
 
 The daemon is not enabled at boot (upstream default); the user session
-starts it on demand.
+starts it on demand. The module also enables `services.pipewire` with
+`lib.mkDefault true`, as upstream's NixOS module does: the audio broker
+speaks PipeWire, and the default keeps an explicit choice intact.
 
 ### Android storage
 
@@ -156,30 +170,33 @@ traverse `/metadata` before init adjusts anything below it).
 
 ### `/usr/bin` compatibility symlinks
 
-The Droidloom binaries reference some paths under `/usr/bin` as compile-time
+The Droidloom binaries reference a few paths under `/usr/bin` as compile-time
 constants. NixOS leaves `/usr/bin` empty, so the module creates declarative
 symlinks (toggle with `enableUsrBinCompat`; every entry cites the
 referencing source file in `nix/module.nix`):
 
 | Path | Provided by | Referenced by |
 | --- | --- | --- |
-| `/usr/bin/timeout` | coreutils | droidloomctl diagnostics, APK install, games driver |
-| `/usr/bin/nsenter` | util-linux | droidloomctl diagnostics, APK install |
-| `/usr/bin/adb` | android-tools | ADB bridge (`droidloomctl logs/crashes` device view) |
-| `/usr/bin/systemd-run` | systemd | ADB bridge user server |
-| `/usr/bin/env` | coreutils | ADB bridge, root helper |
-| `/usr/bin/getent` | glibc | root helper account lookup |
-| `/usr/bin/pkexec` | polkit wrapper | root helper setup/GPU selection |
-| `/usr/bin/runuser` | util-linux | root helper lifecycle hooks |
-| `/usr/bin/systemctl` | system systemd | root helper stop paths |
-| `/usr/bin/kill` | util-linux | translation benchmark |
+| `/usr/bin/env` | coreutils | ADB bridge: the ADB server template `env -i PATH=… adb start-server` |
+| `/usr/bin/adb` | android-tools | ADB bridge: resolved from that fixed `PATH`, not from the daemon's |
+| `/usr/bin/droidloomctl` | host package | `Exec`/`TryExec` of the XDG desktop entries `droidloom-applications` writes |
+
+Everything else Droidloom runs (`systemctl`, `systemd-run`, `timeout`,
+`nsenter`, `ip`, `mount`, …) is invoked by bare name and resolved from the
+PATH the daemon or the user unit is given, so it needs no `/usr/bin` entry.
+
+On purpose there is no `/usr/bin/droidloom-update`: `droidloomctl update`
+ships system content through pacman, which the Nix store owns.
 
 ### External tools on the daemon's PATH
 
 `droidloomd.service` adds `iproute2`, `nftables`, `iptables`, `util-linux`,
-`e2fsprogs`, `rsync`, `coreutils`, `gnutar`, `zstd`, `android-tools`, and
-`systemd` to its PATH for the bare-name invocations in the supervisor
-(netns/veth setup, nft rules, storage migration, backups).
+`e2fsprogs`, `rsync`, `coreutils`, `gnutar`, `zstd`, `android-tools`,
+`systemd`, and `kmod` to its PATH for the bare-name invocations in the
+supervisor (netns/veth setup, nft rules, storage migration, backups, module
+loading in development mode). The user units get `coreutils`, `util-linux`,
+`systemd`, and the system profile, which is what `droidloomctl` and its
+diagnostics paths call.
 
 ## First run and usage
 
@@ -206,22 +223,25 @@ upstream `systemctl --user enable droidloom.service`.
   `services.droidloom.graphicsBackend`/`gpu` and rebuild instead.
 - `droidloomctl update` is intentionally inert: system content is owned by
   the Nix store.
-- The root helper (`droidloom-package-helper`) is still shipped and usable
-  (its `pkexec`/`getent`/`systemctl` paths are among the compat symlinks),
-  but the module performs its work declaratively, so `droidloomctl start`
-  never invokes it.
+- The root helper (`droidloom-package-helper`) is not reachable: its entry
+  point `/usr/lib/droidloom/droidloom-package-helper` does not exist here
+  (there is no pacman package to install it), and the module performs the
+  helper's work declaratively anyway, so `droidloomctl start` never invokes
+  it.
 
 ## Updating the prebuilt package pins
 
 ```console
-$ ./nix/update-prebuilt-hashes.sh            # version from packaging/arch/version.json
-$ ./nix/update-prebuilt-hashes.sh 0.1.0 50   # explicit version and release
+$ ./nix/update-prebuilt-hashes.sh            # current published versions
+$ ./nix/update-prebuilt-hashes.sh --verify   # also download and hash each package
 ```
 
-The script downloads each package from the release endpoint once (cached
-temporarily), records its SHA-256, and copies the per-partition hashes from
-the published `base.json`. Review the diff of
-`nix/droidloom-packages.json`, then rebuild.
+The script reads the pacman repository database Droidloom publishes per
+architecture (`droidloom/{arch}/droidloom.db`), which names the version and
+SHA-256 of every component, and copies the per-partition hashes from the
+published `base.json`. It warns when `packaging/arch/version.json` and the
+published runtime disagree, so run it after fast-forwarding this tree to a
+new release. Review the diff of `nix/droidloom-packages.json`, then rebuild.
 
 ## Development
 
