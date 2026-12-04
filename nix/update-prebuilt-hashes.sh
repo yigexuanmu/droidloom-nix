@@ -1,33 +1,98 @@
 #!/usr/bin/env python3
 """Regenerate nix/droidloom-packages.json for a Droidloom release.
 
-Run this after bumping packaging/arch/version.json upstream (or after
-fast-forwarding this tree to a new Droidloom release) so the pinned
-prebuilt package hashes match the published artifacts:
+Run this after fast-forwarding this tree to a new Droidloom release (or after
+bumping packaging/arch/version.json upstream) so the pinned prebuilt package
+hashes match the published artifacts:
 
-    ./nix/update-prebuilt-hashes.sh [version] [release]
+    ./nix/update-prebuilt-hashes.sh [--verify]
 
-With no arguments, the version and release are read from
-packaging/arch/version.json. The script downloads each pacman package
-from the project's GitHub release and records its SHA-256, and it copies
-the per-partition hashes from the base.json manifests Droidloom publishes
-(the same manifests the upstream build verifies partitions against).
+Versions and hashes come from the pacman repository database Droidloom
+publishes per architecture (droidloom/{arch}/droidloom.db). The database
+names one package per component, so every component keeps the version
+Droidloom currently ships: the image and runtime follow the release, and the
+base partitions stay at their last rebuild, which is what upstream's own
+NixOS packaging pins too. The database also carries the SHA-256 pacman
+verifies after download, so this needs a few kilobytes instead of the two
+gigabytes of packages.
+
+The three base partitions are re-verified at build time against the hashes
+in the published base.json manifests, so those are copied from there.
+
+--verify additionally downloads every package and compares it against the
+pin, which is what the Nix build will do anyway; use it to check a pin
+without building.
 """
 
+import gzip
+import io
 import json
 import sys
+import tarfile
 import urllib.request
 from pathlib import Path
 
+PAGES_BASE_URL = "https://denialwm.github.io/droidloom"
 PACKAGE_BASE_URL = "https://github.com/denialwm/droidloom/releases/download/packages"
-BASE_JSON_URL = "https://denialwm.github.io/droidloom/{arch}/base.json"
 ARCHITECTURES = ("x86_64", "aarch64")
 COMPONENTS = ("runtime", "image", "base")
+PACKAGE_NAMES = {f"droidloom-{component}": component for component in COMPONENTS}
 
 
 def fetch(url: str) -> bytes:
     with urllib.request.urlopen(url) as response:
         return response.read()
+
+
+def version_key(version: str) -> tuple:
+    """Order packaging versions (epoch-, release-aware enough for this use)."""
+    key: list = []
+    for part in version.replace("-", ".").split("."):
+        key.append((0, int(part), "") if part.isdigit() else (1, 0, part))
+    return tuple(key)
+
+
+def database_packages(arch: str) -> dict[str, dict]:
+    """The components in the pacman database, newest version first."""
+    raw = fetch(f"{PAGES_BASE_URL}/{arch}/droidloom.db")
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    found: dict[str, list[dict]] = {}
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        for entry in archive.getmembers():
+            if not entry.isfile() or not entry.name.endswith("/desc"):
+                continue
+            fields: dict[str, list[str]] = {}
+            key = None
+            for line in archive.extractfile(entry).read().decode().splitlines():
+                if line.startswith("%") and line.endswith("%"):
+                    key = line.strip("%")
+                    fields[key] = []
+                elif key is not None and line:
+                    fields[key].append(line)
+            name = (fields.get("NAME") or [""])[0]
+            component = PACKAGE_NAMES.get(name)
+            sha256 = (fields.get("SHA256SUM") or [""])[0]
+            version = (fields.get("VERSION") or [""])[0]
+            if component is None or not sha256 or not version:
+                continue
+            found.setdefault(component, []).append(
+                {"version": version, "sha256": sha256}
+            )
+    packages: dict[str, dict] = {}
+    for component, entries in found.items():
+        entries.sort(key=lambda entry: version_key(entry["version"]), reverse=True)
+        packages[component] = entries[0]
+        if len(entries) > 1:
+            print(
+                f"{arch} {component}: {len(entries)} versions in the database, "
+                f"pinning {entries[0]['version']}",
+                file=sys.stderr,
+            )
+    missing = [component for component in COMPONENTS if component not in packages]
+    if missing:
+        raise SystemExit(f"{arch}: the pacman database has no {missing}")
+    return packages
 
 
 def sha256_file(path: Path) -> str:
@@ -40,48 +105,63 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def main() -> int:
-    repo = Path(__file__).resolve().parent.parent
-    if len(sys.argv) >= 3:
-        version, release = sys.argv[1], sys.argv[2]
-    else:
-        upstream = json.loads(
-            (repo / "packaging" / "arch" / "version.json").read_text()
+def verify(arch: str, component: str, pin: dict) -> None:
+    name = f"droidloom-{component}-{pin['version']}-{arch}.pkg.tar.zst"
+    target = Path(__file__).resolve().parent / f".cache-{name}"
+    try:
+        if not target.exists():
+            print(f"verifying {name} ...")
+            target.write_bytes(fetch(f"{PACKAGE_BASE_URL}/{name}"))
+        actual = sha256_file(target)
+    finally:
+        target.unlink(missing_ok=True)
+    if actual != pin["sha256"]:
+        raise SystemExit(
+            f"{arch} {component}: downloaded {actual}, pinned {pin['sha256']}"
         )
-        version, release = upstream["version"], upstream["release"]
-    full_version = f"{version}-{release}"
+
+
+def main() -> int:
+    verify_downloads = "--verify" in sys.argv[1:]
+    repo = Path(__file__).resolve().parent.parent
+    release = json.loads((repo / "packaging" / "arch" / "version.json").read_text())
+    expected = f"{release['version']}-{release['release']}"
 
     architectures: dict[str, dict] = {}
     for arch in ARCHITECTURES:
-        entry: dict = {}
-        for component in COMPONENTS:
-            name = f"droidloom-{component}-{full_version}-{arch}.pkg.tar.zst"
-            target = Path(__file__).resolve().parent / f".cache-{name}"
-            if not target.exists():
-                print(f"downloading {name} ...")
-                target.write_bytes(fetch(f"{PACKAGE_BASE_URL}/{name}"))
-            entry[component] = {"sha256": sha256_file(target)}
-            target.unlink()
-        base_manifest = json.loads(fetch(BASE_JSON_URL.format(arch=arch)))
-        if base_manifest["version"] != full_version:
+        entry = database_packages(arch)
+        if verify_downloads:
+            for component in COMPONENTS:
+                verify(arch, component, entry[component])
+        for component in ("runtime", "image"):
+            if entry[component]["version"] != expected:
+                print(
+                    f"warning: {arch} {component} is pinned at "
+                    f"{entry[component]['version']}, but packaging/arch/version.json "
+                    f"says {expected}",
+                    file=sys.stderr,
+                )
+        manifest = json.loads(fetch(f"{PAGES_BASE_URL}/{arch}/base.json"))
+        if manifest["version"] != entry["base"]["version"]:
             print(
                 f"warning: published base.json for {arch} is "
-                f"{base_manifest['version']}, not {full_version}"
+                f"{manifest['version']}, but the base package is "
+                f"{entry['base']['version']}",
+                file=sys.stderr,
             )
         entry["partitions"] = {
-            name: digest
-            for name, digest in sorted(base_manifest["images"].items())
+            name: digest for name, digest in sorted(manifest["images"].items())
         }
         architectures[arch] = entry
 
     output = {
-        "version": version,
-        "release": release,
         "comment": (
             "Pinned Droidloom release packages from "
             "https://github.com/denialwm/droidloom/releases/download/packages. "
-            "Regenerate with nix/update-prebuilt-hashes.sh after bumping "
-            "packaging/arch/version.json."
+            "Each component keeps the version Droidloom publishes for it: the "
+            "base partitions change far less often than the image and runtime, "
+            "so they stay at their last rebuild. Regenerate with "
+            "nix/update-prebuilt-hashes.sh."
         ),
         "architectures": architectures,
     }

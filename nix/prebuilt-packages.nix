@@ -21,7 +21,6 @@
 }:
 let
   info = builtins.fromJSON (builtins.readFile packagesInfo);
-  version = "${info.version}-${toString info.release}";
 
   # The platform of the evaluation decides which published package set is
   # used; the packages exist for x86_64 and aarch64 only.
@@ -39,15 +38,20 @@ let
   packageBaseUrl =
     "https://github.com/denialwm/droidloom/releases/download/packages";
 
+  # Every component is pinned to its own version: Droidloom republishes the
+  # image and runtime with each release but rebuilds the base partitions only
+  # when their contents change, and the release endpoint keeps both.
+  versionOf = component: info.architectures.${arch}.${component}.version;
+
   fetchPackage = component: fetchurl {
-    url = "${packageBaseUrl}/droidloom-${component}-${version}-${arch}.pkg.tar.zst";
+    url = "${packageBaseUrl}/droidloom-${component}-${versionOf component}-${arch}.pkg.tar.zst";
     sha256 = info.architectures.${arch}.${component}.sha256;
   };
 
   # pacman packages are plain zstd-compressed tarballs of a /usr tree.
   extractPackage =
     { component }:
-    runCommand "droidloom-${component}-extracted-${version}" {
+    runCommand "droidloom-${component}-extracted-${versionOf component}" {
       src = fetchPackage component;
       nativeBuildInputs = [ zstd ];
     } ''
@@ -75,7 +79,7 @@ let
           fi
         '';
     in
-    runCommand "droidloom-android-${version}" { } ''
+    runCommand "droidloom-android-${versionOf "image"}" { } ''
       mkdir -p "$out"
       cp -a ${image}/usr "$out/usr"
       # The copied store paths are read-only; unlock them so the base package
