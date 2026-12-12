@@ -435,7 +435,8 @@ releases the cgroup. Repeating teardown must be safe.
 
 `running` means the namespace owner is alive. Android readiness additionally
 requires `sys.boot_completed=1`, `sys.droidloom.framework_ready=1`, the native
-framework RPC endpoint, and the task-control socket. Public `droidloomctl start`
+framework RPC endpoint, the task-control socket and, for up to 20 seconds, the
+unlocked Android user (`sys.droidloom.credential=verified`). Public `droidloomctl start`
 and `restart` wait for readiness; `--no-wait` and internal `--cell` orchestration
 retain service/cell-only startup. `droidloomctl wait` observes readiness without
 starting or restarting the cell. `status` reports the current observed stage.
@@ -488,4 +489,6 @@ binds SystemUI and presenter over host channel 6, `%t/droidloom/media.sock`
 bound at `/dev/socket/droidloom-framework-host/media`: big-endian u32-framed
 JSON, whole player records up to 1 MiB with artwork only when metadata
 changed, and removals by player ID. The presenter answers with commands by
-player ID and drops every player when the connection ends.
+player ID and drops every player when the connection ends. Web links for the
+host's browser use host channel 7, `%t/droidloom/links.sock`: one connection from
+SystemUI per link, UTF-8 until its end, `http` and `https` only.

@@ -6,6 +6,50 @@ components, assembles the Android image, and produces matching
 when its Android partitions changed. It uses pinned upstream Android base and toolchain inputs;
 it does not rebuild every upstream Android component from source.
 
+## Build only the Rust programs
+
+A change to a Rust program that runs on the host does not need the Android build.
+Install the [published packages](INSTALL.md), which include the Android image, and
+check out the release `pacman` shows, so that both sides speak the same protocols:
+
+```console
+pacman -Q droidloom-runtime
+git checkout v0.1.0-62
+```
+
+Install the compiler and the libraries the programs link against. On Arch Linux:
+
+```console
+sudo pacman -S --needed rustup gcc pkgconf libpipewire wayland libxkbcommon mesa libdrm
+```
+
+Build the changed program, put it over the installed one and restart Droidloom,
+which closes the open Android apps:
+
+```console
+cargo build --locked --release -p droidloom-wayland
+sudo install -m755 target/release/droidloom-wayland /usr/bin/
+systemctl --user restart droidloom.service
+```
+
+| Cargo package | Programs in `/usr/bin` |
+|---|---|
+| `droidloom-wayland` | `droidloom-wayland` |
+| `droidloom-supervisor` | `droidloomd`, `droidloomctl`, `droidloom-supervisor`: install all three |
+| `droidloom-applications` | `droidloom-applications` |
+| `droidloom-audio` | `droidloom-audio` |
+| `droidloom-gpu-server` | `droidloom-gpu-server` |
+| `droidloom-devices` | `droidloom-devices` |
+| `droidloom-doctor` | `droidloom-doctor` |
+
+`sudo pacman -S droidloom-runtime` puts the published programs back, and so does the
+next update; restart Droidloom afterwards.
+
+Code that runs inside Android needs the full build below: everything in `android/`,
+and the crates the root `Android.bp` names, such as `droidloom-composer`. So do the
+packages themselves. `packaging/arch/PKGBUILD.in` is a template that the package builder
+fills in; `makepkg` cannot run it directly.
+
 ## Shipping with GitHub Actions
 
 `.github/workflows/ship.yml` runs on pushes to `main` or a manual dispatch of
@@ -450,9 +494,9 @@ the packages by following [INSTALL.md](INSTALL.md).
 
 Normal builds fetch [Teto](https://github.com/denialwm/teto), the Translation
 Engine with Target Optimization, at exact commit
-`917021cf3ecd077eb1581146a79d2265011755b8`, pinned in
+`b58cc4b6143cc4e93f3cf6b62d549616c9c4fcee`, pinned in
 `android/manifest/native-bridge-lock.json`. It includes the memory-reservation,
-FPCR rounding, breakpoint/ptrace and JNI-table isolation fixes. No local
+FPCR rounding, breakpoint/ptrace, JNI-table isolation and store-exclusive fixes. No local
 development checkout is needed for these fixes.
 
 For further Teto development, use a separate Git checkout whose `origin`
@@ -478,10 +522,9 @@ Teto's `droidloom` branch includes `android-mmap-noreserve`,
 enabled by Droidloom's `ro.berberis.flags`.
 It gives private anonymous guest mappings Android's expected
 overcommit behavior without modifying the desktop's global memory policy. Strict
-host overcommit policy still applies. The pin adds branding, licensing documents
-and change notices to the previously validated translator code (3743 host tests
-passed, three skipped; Brawl Stars
-startup confirmed by the user). Pinning source does not publish new packages or
+host overcommit policy still applies. The pin makes a store-exclusive
+fail after another thread's store-exclusive to the same address (3740 host tests
+passed, three skipped). Pinning source does not publish new packages or
 replace existing installed images and local library overrides. Teto derives from
 Digitalis/AOSP Berberis; upstream history and notices remain intact. Existing
 `berberis_*` ABI names, build targets, source paths, and the local

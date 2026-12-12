@@ -21,6 +21,7 @@ mod insets;
 mod keyboard_layout;
 mod keys;
 mod layers;
+mod links;
 mod media;
 mod notifications;
 mod presentation_audit;
@@ -329,8 +330,13 @@ struct TaskWindow {
     /// Held while a shown Android window has `FLAG_KEEP_SCREEN_ON`. Denial
     /// keeps its displays on only while this window is visible.
     idle_inhibitor: Option<ZwpIdleInhibitorV1>,
-    /// The Android window hid the status bar, and the toplevel asked to be
-    /// fullscreen. The compositor decides; this only avoids repeating.
+    /// The Android window hid the status bar.
+    immersive: bool,
+    /// The host shows this window the way a phone does, filling the screen
+    /// under its own status bar.
+    phone: bool,
+    /// The toplevel asked to be fullscreen. The compositor decides; this only
+    /// avoids repeating.
     fullscreen: bool,
     /// Present while Android lays the window out around the on-screen
     /// keyboard instead of the compositor moving it.
@@ -351,6 +357,23 @@ struct TaskWindow {
 impl TaskWindow {
     fn headless(&self) -> bool {
         self.package == BOOTSTRAP_PACKAGE
+    }
+
+    /// An immersive app takes a phone's whole screen, as it does on Android.
+    /// On a desktop it stays in its window, as in Android's desktop mode:
+    /// the user makes it fullscreen.
+    fn update_fullscreen(&mut self) {
+        let fullscreen = self.immersive && self.phone;
+        if self.fullscreen != fullscreen
+            && let Some(window) = self.window.as_ref().filter(|_| !self.closing)
+        {
+            if fullscreen {
+                window.set_fullscreen(None);
+            } else {
+                window.unset_fullscreen();
+            }
+            self.fullscreen = fullscreen;
+        }
     }
 
     fn accepts_present(&self) -> bool {
@@ -419,6 +442,7 @@ struct App {
     clipboard: clipboard::Clipboard,
     clipboard_inputs: VecDeque<(TaskObjectId, InputEvent, u64)>,
     text_input: text_input::TextInput,
+    links: links::Links,
     /// Android's hint for each group of the host keymap, and the active group.
     keyboard_groups: Vec<keyboard_layout::Hint>,
     keyboard_group: u32,
@@ -1170,6 +1194,9 @@ impl App {
                     icon.destroy();
                 }
                 window.set_min_size(Some((1, 1)));
+                if self.window_policy.opens_maximized(package) {
+                    window.set_maximized();
+                }
                 if let Some(manager) = &self.insets_manager {
                     manager.set_self_managed(window.wl_surface());
                 }
@@ -1252,6 +1279,8 @@ impl App {
                 hide_due: None,
                 targets_used: None,
                 idle_inhibitor: None,
+                immersive: false,
+                phone: self.window_policy.is_mobile(),
                 fullscreen: false,
                 keyboard_inset,
                 keyboard_logical: 0,
@@ -2253,23 +2282,12 @@ impl App {
                 }
             }
             EndpointAction::SetFullscreen { object, fullscreen } => {
-                // An immersive Android app hid its status bar: ask for the
-                // whole output, as a native fullscreen app would, and give it
-                // back when the app shows the bar again.
                 let task = self
                     .tasks
                     .get_mut(&object)
                     .ok_or(PresenterError::UnknownTask(object))?;
-                if task.fullscreen != fullscreen
-                    && let Some(window) = task.window.as_ref().filter(|_| !task.closing)
-                {
-                    if fullscreen {
-                        window.set_fullscreen(None);
-                    } else {
-                        window.unset_fullscreen();
-                    }
-                    task.fullscreen = fullscreen;
-                }
+                task.immersive = fullscreen;
+                task.update_fullscreen();
             }
             EndpointAction::RequestActivation { object } => {
                 if self.focused != Some(object)
@@ -3022,6 +3040,12 @@ impl WindowHandler for App {
         if !task.accepts_present() {
             return;
         }
+        // Denial tiles a window on all four edges only where it runs its phone
+        // layout; a window can move between that and a desktop monitor. Other
+        // compositors tile desktop windows so: there the session mode decides.
+        task.phone = self.window_policy.is_mobile()
+            || (self.insets_manager.is_some() && configure.is_tiled());
+        task.update_fullscreen();
         let suspended = configure.state.contains(WindowState::SUSPENDED);
         if task.suspended != suspended {
             let before = task.visibility();
@@ -4208,6 +4232,7 @@ fn run() -> Result<(), PresenterError> {
             socket_path.with_file_name("text-input.sock"),
             globals.bind(&qh, 1..=1, ()).ok(),
         )?,
+        links: links::Links::start(socket_path.with_file_name("links.sock"))?,
         keyboard_groups: Vec::new(),
         keyboard_group: 0,
         registry_state: RegistryState::new(&globals),
@@ -4407,6 +4432,11 @@ fn poll_sources(
             revents: 0,
         });
     }
+    descriptors.push(libc::pollfd {
+        fd: app.links.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
     if let Some((fd, events)) = app.direct_input.fd() {
         descriptors.push(libc::pollfd {
             fd,
@@ -4506,6 +4536,14 @@ fn poll_sources(
         .any(|event| Some(event.fd) == controllers && event.revents & libc::POLLIN != 0)
     {
         app.controllers.readable();
+    }
+    let links = app.links.fd();
+    if descriptors
+        .iter()
+        .any(|event| event.fd == links && event.revents & libc::POLLIN != 0)
+        && let Some(link) = app.links.next()
+    {
+        app.activation.open_link(&event_queue.handle(), link);
     }
     app.direct_input.notify_ready(descriptors);
     if app
