@@ -198,8 +198,8 @@ not start a stopped runtime.
 
 This is the upstream Droidloom source tree plus a Nix flake in `flake.nix` and
 `nix/`. The Droidloom sources are **not modified**; every NixOS adaptation
-lives in the flake (generated configuration, tmpfiles, systemd units, and
-compat symlinks).
+lives in the flake (generated configuration, tmpfiles, systemd units, the APK
+file association, and compat symlinks).
 
 ### What is built from source, and what is not
 

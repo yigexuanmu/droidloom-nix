@@ -169,7 +169,7 @@ droidloomctl start
 
 本仓库是上游 Droidloom 源码树，外加 `flake.nix` 和 `nix/` 下的 Nix flake。
 Droidloom 的源码**未被修改**，所有 NixOS 适配都放在 flake 里（生成的配置、
-tmpfiles、systemd 单元和兼容软链接）。
+tmpfiles、systemd 单元、APK 文件关联和兼容软链接）。
 
 ### 哪些从源码构建，哪些不是
 

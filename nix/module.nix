@@ -16,6 +16,8 @@
 #     host_storage::validate requires direct data/ and metadata/ directories)
 #   - the droidloomd system service and the user session units from
 #     packaging/systemd, with ExecStart paths pointing into the store
+#   - the `droidloom-install-apk.desktop` entry from packaging/arch and its
+#     MIME registration, so an .apk installs with a double-click (release 63)
 #   - /usr/bin compat symlinks for the paths the binaries hardcode at
 #     compile time (no source modification; see usrBinCompat)
 #
@@ -160,6 +162,18 @@ let
       android_runtime_directories = map rewriteOverride (merged.android_runtime_directories or [ ]);
     };
 
+  # Release 63 opens APK files with a double-click: the pacman package installs
+  # packaging/arch/droidloom-install-apk.desktop (tools/droidloom-update/
+  # src/package.rs) and the desktop resolves
+  # application/vnd.android.package-archive to that entry. NixOS has no such
+  # package, so the module ships the same file from `environment.systemPackages`
+  # and names it the default handler for the type. NoDisplay=true keeps it out
+  # of launchers; the entry only exists to be the file's opener.
+  installApkEntry = pkgs.runCommand "droidloom-install-apk" { } ''
+    install -Dm644 ${../packaging/arch/droidloom-install-apk.desktop} \
+      "$out/share/applications/droidloom-install-apk.desktop"
+  '';
+
   # Symlinks under /usr/bin for the absolute paths the compiled binaries
   # reference. Each entry cites the referencing code. These are created
   # through tmpfiles (declarative); the Droidloom source is not modified.
@@ -262,6 +276,24 @@ let
       partOf = [ "droidloom.service" ];
       after = [ "droidloom.service" ];
       unitConfig.ConditionPathExists = "/etc/droidloom/cell.json";
+      environment = {
+        # Release 62 gives host links to Android: the catalog writes the
+        # launchers that answer mailto:/https: and then renews the folder's
+        # handler cache by invoking `update-desktop-database`
+        # (runtime/droidloom-applications/src/lib.rs, refresh_link_handlers).
+        # That tool is desktop-file-utils; without it on PATH the entries are
+        # written but never registered, and the notice on stderr is the only
+        # symptom. mkForce for the same reason as the presenter unit below: a
+        # plain definition conflicts with nixos-unstable's default
+        # environment.PATH on user services.
+        PATH = lib.mkForce (
+          lib.makeBinPath [
+            pkgs.desktop-file-utils
+            pkgs.coreutils
+          ]
+          + ":/run/current-system/sw/bin"
+        );
+      };
       serviceConfig = {
         ExecStart = "${droidloom}/bin/droidloom-applications";
         Restart = "on-failure";
@@ -517,7 +549,16 @@ in
     # interactive PATH; the systemd units reference the store path
     # directly and would work without this, but the documented
     # `droidloomctl start` workflow would not.
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [
+      cfg.package
+      installApkEntry
+    ];
+
+    # Double-clicking an .apk installs it, as on the pacman installation. The
+    # key is a per-mime default so a configuration that prefers another APK
+    # handler still merges its own value over this one.
+    xdg.mime.defaultApplications."application/vnd.android.package-archive" =
+      lib.mkDefault "droidloom-install-apk.desktop";
 
     # The audio broker speaks PipeWire; upstream's NixOS module enables the
     # service as well. mkDefault keeps an explicit choice (including
