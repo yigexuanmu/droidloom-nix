@@ -2,36 +2,36 @@
   "comment": "Pinned Droidloom release packages from https://github.com/denialwm/droidloom/releases/download/packages. Each component keeps the version Droidloom publishes for it: the base partitions change far less often than the image and runtime, so they stay at their last rebuild. Regenerate with nix/update-prebuilt-hashes.sh.",
   "architectures": {
     "x86_64": {
-      "base": {
-        "version": "0.1.0-62",
-        "sha256": "0d9c970535b1d916153dfefc59816f94a8c1a49ef7dc35e80d54e8a2d82f78b4"
-      },
       "image": {
-        "version": "0.1.0-64",
-        "sha256": "f85ee7d668d57b19bdf80268f240d4c183664054ee6a61a88c132c52f7ee329c"
+        "version": "0.1.0-67",
+        "sha256": "f48b57cf11e9cea4f52e07cd0b3bc971de42b184c7e60600c6892342c7f1f3bc"
+      },
+      "base": {
+        "version": "0.1.0-65",
+        "sha256": "13704ff26555a9daa4243bcbb6c53e55b6059d8e82b7a7d6b34a4b6e2d4f666e"
       },
       "runtime": {
-        "version": "0.1.0-64",
-        "sha256": "921f8cf22b573a986d1fd0b0e7138b9a9d1695b910cf59ecfe4febaa3b8c9d84"
+        "version": "0.1.0-67",
+        "sha256": "6f5beb352218845b07c6febf22c43c83b4f9d80df9610e300f1c34fe72a93f72"
       },
       "partitions": {
         "product.img": "d753e625700fbae949f5b6b78614f3a1d04503c4765bdc654f229c3e3e7195d4",
-        "system.img": "3f05ad31bb851e1ff4bffd67e063f8a4183dafb408fe47947058d2b2b6de588b",
+        "system.img": "9e0122d792ccb1b0fbb9324e9641796a7c94ece3dbfa518ef9f0f30663972401",
         "system_ext.img": "0f719b318ed03b5b471393accf19d3c71d9053354c9cccf94d91777e0f52274d"
       }
     },
     "aarch64": {
       "image": {
-        "version": "0.1.0-64",
-        "sha256": "ae1e4d8db9ab69ef944e1f57585d52bf9b46d32238c82a3e923242c64a5a2755"
+        "version": "0.1.0-67",
+        "sha256": "f46a4769777d5cbc054943c967d529a130fa60838c87a4543e67b09aa7418a8b"
       },
       "base": {
         "version": "0.1.0-49",
         "sha256": "40712a6eb1bcc451c8c4bdd2ca5b2951f845d041c4746a4bb2a07b3259b49473"
       },
       "runtime": {
-        "version": "0.1.0-64",
-        "sha256": "7e339d0ec5bf20b58bc056b3a8cf1f66d69beaadfeddad6fc0a9a06d03ec137f"
+        "version": "0.1.0-67",
+        "sha256": "92ffbc8b40ce49325ca662097b038c0c1c4a340a9867835eee7c18265f7f9559"
       },
       "partitions": {
         "product.img": "376a439a8ce38d74f0f5993ce679f2cc13059d91f10270abe6da8f6ff7fe7513",
