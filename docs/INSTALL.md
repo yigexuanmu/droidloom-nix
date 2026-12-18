@@ -13,7 +13,8 @@ here.
 - A Wayland desktop. Ubuntu picks an X11 session on some NVIDIA machines: choose
   the Wayland one from the gear on the login screen.
 - An AMD, Intel or NVIDIA GPU, or on aarch64 a Qualcomm Adreno through the
-  kernel's `msm` driver or an Arm Mali through `panthor` or `panfrost`. AMD,
+  kernel's `msm` driver (its GPU bound to `adreno` on newer mainline
+  kernels) or an Arm Mali through `panthor` or `panfrost`. AMD,
   Intel, Adreno and Mali render natively. NVIDIA, on
   x86_64, renders through [GPU forwarding](gpu-forwarding.md) and needs the
   proprietary driver, version 555 or newer, with its Vulkan driver
@@ -257,8 +258,7 @@ systemctl --user disable droidloom.service
 systemctl --user enable droidloom.service
 ```
 
-Settings on Denial has the same switch. NixOS starts it through the module: there,
-`systemctl --user mask droidloom.service` turns it off. A compositor started without
+Settings on Denial has the same switch. A compositor started without
 a systemd session (`graphical-session.target`), such as plain Hyprland or Sway,
 needs `droidloomctl start` among its startup commands.
 

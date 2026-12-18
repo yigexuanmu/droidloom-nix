@@ -127,6 +127,11 @@ completes to match a bootloader picture a cell does not have. Android reports
 every override as a window's, and SystemUI gives a window's level to the host's
 backlight, so the host's screen flashed to that default at each start.
 
+`0013-droidloom-host-owns-low-battery.patch` keeps BatteryService from shutting
+Android down at 0 % or a critical battery level. The cell runs on the host's
+power and the host shuts down when its battery is empty; Android stopping first
+only took the user's apps away, as on a charger too slow to show as charging.
+
 `DroidloomCredential` gives Android user 0 a random 32-character password that
 nobody types. The lifecycle daemon keeps it beside the cell's storage on the
 host, readable by root alone, and gives it to system_server at each start
@@ -382,9 +387,10 @@ savings.
 
 `0001-droidloom-bottom-navigation-insets.patch` is the narrow system-server
 exception for host system bars. Android's freeform policy strips system-bar
-insets, so the patch supplies visible 33.6 dp top status-bar and 16.8 dp bottom navigation
+insets, so the patch supplies visible top status-bar and bottom navigation
 sources, plus bottom mandatory gestures, after that policy and to activity
-WindowMetrics. It is enabled
+WindowMetrics, at the heights the host reports for each task and none where it
+reports none, as on a desktop. It is enabled
 only by Droidloom's existing read-only task-window product marker. See
 [`navigation-insets.md`](../../docs/contracts/navigation-insets.md) for the API,
 explicit services build, packaging and validation contract.

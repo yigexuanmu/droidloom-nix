@@ -21,7 +21,8 @@ const RULE: &str = "/etc/polkit-1/rules.d/49-droidloom.rules";
 /// This helper runs as root for a desktop user, so it finds programs here and
 /// never in the caller's PATH. The last two directories are NixOS's.
 const PATH: &str = "/usr/bin:/usr/sbin:/run/wrappers/bin:/run/current-system/sw/bin";
-const USER_UNIT: &str = "/usr/lib/systemd/user/droidloom.service";
+/// The user unit: the package's, or on NixOS the one its module links into /etc.
+const USER_UNITS: [&str; 2] = ["/usr/lib/systemd/user/droidloom.service", "/etc/systemd/user/droidloom.service"];
 const HELPER: &str = "/usr/lib/droidloom/droidloom-package-helper";
 const RECIPE: &str = "/usr/share/droidloom/cell-template.json";
 const VERSION: &str = "/usr/share/droidloom/package.json";
@@ -274,13 +275,15 @@ fn start_at_login(home: &Path) -> Result<()> {
         std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default))
     };
     let done = folder("XDG_STATE_HOME", ".local/state").join("droidloom/starts-at-login");
-    // NixOS has the unit elsewhere; its module does this.
-    if done.exists() || !Path::new(USER_UNIT).exists() {
+    let Some(unit) = USER_UNITS.into_iter().find(|unit| Path::new(unit).exists()) else {
+        return Ok(());
+    };
+    if done.exists() {
         return Ok(());
     }
     let wants = folder("XDG_CONFIG_HOME", ".config").join("systemd/user/graphical-session.target.wants");
     fs::create_dir_all(&wants)?;
-    match std::os::unix::fs::symlink(USER_UNIT, wants.join("droidloom.service")) {
+    match std::os::unix::fs::symlink(unit, wants.join("droidloom.service")) {
         Ok(()) => eprintln!("Droidloom now starts with your session. To turn that off: systemctl --user disable droidloom.service"),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
@@ -290,7 +293,9 @@ fn start_at_login(home: &Path) -> Result<()> {
     Ok(())
 }
 /// Render nodes can trade numbers between boots when there are several GPUs.
-/// rpm-ostree and NixOS change the package without running `after_install`.
+/// rpm-ostree and NixOS change the package without running `after_install`,
+/// nor the Google apps add-on's: setup also runs when the add-on is there for
+/// storage it can still join, and when setup never finished (no state).
 fn before_start() -> Result<()> {
     require_root()?;
     let sys = Path::new("/sys/class/drm");
@@ -299,8 +304,12 @@ fn before_start() -> Result<()> {
     };
     let version = read_json(Path::new(VERSION))?;
     let updated =
-        optional_json(Path::new(STATE))?.is_some_and(|state| state["version"] != version);
+        optional_json(Path::new(STATE))?.is_none_or(|state| state["version"] != version);
+    let gapps = spec["data_dir"]
+        .as_str()
+        .is_some_and(|data| selects_gapps(&spec, Path::new(GAPPS), Path::new(data)));
     if !updated
+        && !gapps
         && (HostGpu::list(sys)?.len() < 2
             || is_current(&spec, &graphics(sys, &chosen_gpu(Some(&spec))?)?))
     {

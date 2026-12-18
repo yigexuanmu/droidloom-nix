@@ -24,6 +24,8 @@ mod layers;
 mod links;
 mod media;
 mod notifications;
+mod presentation;
+mod push;
 mod presentation_audit;
 mod readiness;
 mod resize;
@@ -62,9 +64,7 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Reg
 use smithay_client_toolkit::dmabuf::{DmabufFeedback, DmabufHandler, DmabufState};
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
-use smithay_client_toolkit::presentation_time::{
-    PresentTime, PresentationTimeHandler, PresentationTimeState,
-};
+use smithay_client_toolkit::presentation_time::PresentTime;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
@@ -127,6 +127,9 @@ const RELEASE_POLL_FALLBACK: Duration = Duration::from_millis(4);
 /// The longest a suspended task keeps running while SurfaceFlinger composes
 /// the frame that takes its buffers off the window.
 const HIDE_GRACE: Duration = Duration::from_millis(250);
+/// The status bar and home indicator over a phone window, in logical pixels,
+/// of a Denial too old to report them (insets protocol before version 3).
+const OLDER_DENIAL_PHONE_INSETS: (u32, u32) = (48, 24);
 /// How long a task keeps its composition targets after `SurfaceFlinger` last
 /// composed it: the time `SurfaceFlinger` keeps its `RenderEngine` after a draw.
 const IDLE_TARGETS: Duration = Duration::from_secs(10);
@@ -345,6 +348,13 @@ struct TaskWindow {
     keyboard_logical: u32,
     /// The covered height last sent to Android, in buffer pixels.
     keyboard_sent: Option<u32>,
+    /// Present while the compositor reports how much of the window its own
+    /// status bar and home indicator cover.
+    system_insets: Option<insets::DenialSystemInsetsV1>,
+    /// The covered top and bottom in logical pixels, as last reported.
+    system_insets_logical: (u32, u32),
+    /// The covered top and bottom last sent to Android, in buffer pixels.
+    system_insets_sent: Option<(u32, u32)>,
     /// The refresh rates last sent to Android (mHz, the user's first).
     refresh_rates_sent: Vec<u32>,
     /// The frame rate Android's display mode asks for on this object (mHz,
@@ -453,7 +463,7 @@ struct App {
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     host_display_powered: Option<bool>,
     published_display_power: Option<bool>,
-    presentation_time: PresentationTimeState,
+    presentation_time: presentation::Presentation,
     presentation_clock: Option<u32>,
     seat_state: SeatState,
     dmabuf_state: DmabufState,
@@ -918,6 +928,53 @@ impl App {
         Ok(())
     }
 
+    /// Tells Android how much of the task the compositor's status bar and home
+    /// indicator cover, in the task's buffer pixels, when that changed. A
+    /// compositor without them never reports any, and Android has no bars.
+    fn update_task_system_insets(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
+        let Some(task) = self.tasks.get(&object) else {
+            return Ok(());
+        };
+        // Denial before insets version 3 has its bars over phone windows but
+        // cannot say so: those keep the heights its phone shell has.
+        let older_denial = self
+            .insets_manager
+            .as_ref()
+            .is_some_and(|manager| manager.version() < 3);
+        if (task.system_insets.is_none() && !older_denial)
+            || task.closing
+            || task.configure_serial == 0
+        {
+            return Ok(());
+        }
+        let buffer = |logical: u32| {
+            u32::try_from(
+                (u64::from(logical) * u64::from(task.applied_scale_120)
+                    + u64::from(FRACTIONAL_SCALE_DENOMINATOR / 2))
+                    / u64::from(FRACTIONAL_SCALE_DENOMINATOR),
+            )
+            .unwrap_or(u32::MAX)
+            .min(task.buffer_size.1)
+        };
+        let (top, bottom) = match (&task.system_insets, task.phone) {
+            (Some(_), _) => task.system_insets_logical,
+            (None, true) => OLDER_DENIAL_PHONE_INSETS,
+            (None, false) => (0, 0),
+        };
+        let insets = (buffer(top), buffer(bottom));
+        if task.system_insets_sent == Some(insets) {
+            return Ok(());
+        }
+        self.endpoint
+            .as_ref()
+            .ok_or(PresenterError::Configuration("endpoint disappeared"))?
+            .send_insets(object, insets.0, insets.1)?;
+        if let Some(task) = self.tasks.get_mut(&object) {
+            task.system_insets_sent = Some(insets);
+        }
+        Ok(())
+    }
+
     /// Denial suggested a new turn for the window's buffers: the output's on
     /// its panel. A configured task gets it at once, in its configure again,
     /// as a cadence change is sent.
@@ -1236,6 +1293,14 @@ impl App {
                     keyboard_inset,
                 )
             };
+        // Android makes room for bars only where the compositor says it has
+        // them over the window; elsewhere it has none.
+        let system_insets = window.as_ref().and_then(|window| {
+            self.insets_manager
+                .as_ref()
+                .filter(|manager| manager.version() >= 3)
+                .map(|manager| manager.get_system_insets(window.wl_surface(), qh, object))
+        });
         self.tasks.insert(
             object,
             TaskWindow {
@@ -1285,6 +1350,9 @@ impl App {
                 keyboard_inset,
                 keyboard_logical: 0,
                 keyboard_sent: None,
+                system_insets,
+                system_insets_logical: (0, 0),
+                system_insets_sent: None,
                 refresh_rates_sent: Vec::new(),
                 frame_rate: 0,
                 unmap_requested: false,
@@ -1407,6 +1475,7 @@ impl App {
         }
         self.update_task_density(object)?;
         self.update_task_keyboard_inset(object)?;
+        self.update_task_system_insets(object)?;
         // Before the configure, so Android connects the display with them.
         self.update_refresh_rates()?;
         self.endpoint
@@ -2076,6 +2145,9 @@ impl App {
             }
             if let Some(inset) = task.keyboard_inset.take() {
                 inset.destroy();
+            }
+            if let Some(insets) = task.system_insets.take() {
+                insets.destroy();
             }
             for (_, target) in task.targets {
                 if let Some(buffer) = target.wayland {
@@ -2970,6 +3042,26 @@ impl Dispatch<insets::DenialKeyboardInsetV1, TaskObjectId> for App {
     }
 }
 
+impl Dispatch<insets::DenialSystemInsetsV1, TaskObjectId> for App {
+    fn event(
+        state: &mut Self,
+        _proxy: &insets::DenialSystemInsetsV1,
+        event: insets::denial_system_insets_v1::Event,
+        object: &TaskObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let insets::denial_system_insets_v1::Event::Insets { top, bottom } = event;
+        let Some(task) = state.tasks.get_mut(object) else {
+            return;
+        };
+        task.system_insets_logical = (top, bottom);
+        if let Err(error) = state.update_task_system_insets(*object) {
+            state.fail(&error);
+        }
+    }
+}
+
 impl Dispatch<WpFractionalScaleV1, TaskObjectId> for App {
     fn event(
         state: &mut Self,
@@ -3244,11 +3336,8 @@ impl Dispatch<ZwlrOutputPowerV1, wl_output::WlOutput> for App {
     }
 }
 
-impl PresentationTimeHandler for App {
-    fn presentation_time_state(&mut self) -> &mut PresentationTimeState {
-        &mut self.presentation_time
-    }
-
+impl App {
+    #[allow(clippy::too_many_arguments)]
     fn presented(
         &mut self,
         _conn: &Connection,
@@ -4089,7 +4178,6 @@ smithay_client_toolkit::delegate_output!(App);
 smithay_client_toolkit::delegate_xdg_shell!(App);
 smithay_client_toolkit::delegate_xdg_window!(App);
 smithay_client_toolkit::delegate_dmabuf!(App);
-wayland_client::delegate_dispatch!(App: [WpPresentationFeedback: smithay_client_toolkit::presentation_time::PresentationTimeData] => PresentationTimeState);
 smithay_client_toolkit::delegate_seat!(App);
 smithay_client_toolkit::delegate_keyboard!(App);
 smithay_client_toolkit::delegate_pointer!(App);
@@ -4149,9 +4237,11 @@ fn run() -> Result<(), PresenterError> {
         host_grants.clone(),
     );
     let media = media::Bridge::start(socket_path.with_file_name("media.sock"));
+    let push = push::Bridge::start(socket_path.with_file_name("push.sock"));
     droidloom_cpu_placement::current(droidloom_cpu_placement::Role::Graphics);
     let _notifications = notifications?;
     let _media = media?;
+    let _push = push?;
 
     let render_file = OpenOptions::new()
         .read(true)
@@ -4196,7 +4286,7 @@ fn run() -> Result<(), PresenterError> {
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
     let fractional_scale_manager: WpFractionalScaleManagerV1 = globals.bind(&qh, 1..=1, ())?;
     let dmabuf_state = DmabufState::new(&globals, &qh);
-    let presentation_time = PresentationTimeState::bind(&globals, &qh);
+    let presentation_time = presentation::Presentation::bind(&globals, &qh);
     if !matches!(dmabuf_state.version(), Some(4..)) {
         return Err(PresenterError::DmabufV4Required);
     }
@@ -4230,7 +4320,7 @@ fn run() -> Result<(), PresenterError> {
         clipboard_inputs: VecDeque::new(),
         text_input: text_input::TextInput::new(
             socket_path.with_file_name("text-input.sock"),
-            globals.bind(&qh, 1..=1, ()).ok(),
+            globals.bind(&qh, 1..=2, ()).ok(),
         )?,
         links: links::Links::start(socket_path.with_file_name("links.sock"))?,
         keyboard_groups: Vec::new(),
@@ -4251,7 +4341,7 @@ fn run() -> Result<(), PresenterError> {
         shm: Shm::bind(&globals, &qh)?,
         title_bars,
         xdg_shell,
-        insets_manager: globals.bind(&qh, 1..=2, ()).ok(),
+        insets_manager: globals.bind(&qh, 1..=3, ()).ok(),
         toplevel_icons: globals.bind(&qh, 1..=1, ()).ok(),
         frame_timeline_manager: globals.bind(&qh, 1..=4, ()).ok(),
         cpu_floors: cpu_floor::Floors::new(),

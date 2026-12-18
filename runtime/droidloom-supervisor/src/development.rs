@@ -14,7 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
@@ -698,6 +698,10 @@ fn cleanup_runtime_directory(spec: &CellSpec) -> Result<(), DevelopmentError> {
             spec.runtime_dir.join("android-servicemanager.rc"),
             "remove servicemanager service",
         ),
+        (
+            spec.runtime_dir.with_extension("keymint.sock"),
+            "remove host keymint relay socket",
+        ),
     ] {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -901,13 +905,14 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
     if let Some(policy) = &controllers.cpu_policy {
         bind_cpu_policy(spec, &root, policy)?;
     }
-    for (source, target) in crate::app_properties::prepare(&root, &spec.runtime_dir)
+    let identity = crate::identity::host();
+    for (source, target) in crate::app_properties::prepare(&root, &spec.runtime_dir, &identity)
         .map_err(|source| io_error("prepare Android application properties", source))?
     {
         bind_mount(&source, &target, true)?;
     }
     bind_adb_configuration(spec, &root)?;
-    bind_product_properties(spec, &root)?;
+    bind_product_properties(spec, &root, &identity)?;
     bind_root_servicemanager(spec, &root)?;
 
     // The reusable base is a system-as-root image, but Droidloom has already
@@ -1983,6 +1988,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
             eprintln!("droidloom-supervisor: no media DMA heap, apps cannot decode media: {error}");
         }
     }
+    expose_v4l2_codec_devices(root);
 
     let denial_target = root.join(ANDROID_DENIAL_SOCKET);
     create_mount_target(&denial_target)?;
@@ -2016,12 +2022,13 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     // media volume and the device broker's brightness are framework-only
     // host channels. Their systemd-owned sockets
     // survive broker restarts, preserving the inodes bind-mounted into the
-    // Android cell.
+    // Android cell; droidloom.service restarts with the socket units.
     for name in [
         "clipboard",
         "notifications",
         "media",
         "links",
+        "push",
         "audio",
         "gpu",
         "haptics",
@@ -2053,6 +2060,21 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
             create_mount_target(&target)?;
             bind_mount(&socket, &target, false)?;
         }
+    }
+    let keymint_socket = spec.runtime_dir.with_extension("keymint.sock");
+    if keymint_socket.exists() {
+        if !fs::symlink_metadata(&keymint_socket)
+            .map_err(|source| io_error("stat host keymint relay socket", source))?
+            .file_type()
+            .is_socket()
+        {
+            return Err(DevelopmentError::InvalidInput(
+                "keymint endpoint is not a socket".into(),
+            ));
+        }
+        let target = root.join("dev/socket/droidloom/keymint");
+        create_mount_target(&target)?;
+        bind_mount(&keymint_socket, &target, false)?;
     }
     Ok(())
 }
@@ -2093,6 +2115,134 @@ fn auxiliary_graphics_device_numbers(path: &Path) -> Result<(u32, u32), Developm
         u32::try_from(major).expect("Linux device major"),
         u32::try_from(minor).expect("Linux device minor"),
     ))
+}
+
+const V4L2_VIDIOC_QUERYCAP: libc::c_ulong = 0x8068_5600;
+const V4L2_VIDIOC_ENUM_FMT: libc::c_ulong = 0xc040_5602;
+const V4L2_CAP_VIDEO_M2M_MPLANE: u32 = 0x0000_4000;
+const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
+const V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE: u32 = 10;
+
+fn v4l2_fourcc(tag: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*tag)
+}
+
+fn v4l2_is_compressed_video(fourcc: u32) -> bool {
+    fourcc == v4l2_fourcc(b"H264")
+        || fourcc == v4l2_fourcc(b"HEVC")
+        || fourcc == v4l2_fourcc(b"VP90")
+        || fourcc == v4l2_fourcc(b"AV01")
+}
+
+fn v4l2_is_raw_yuv(fourcc: u32) -> bool {
+    fourcc == v4l2_fourcc(b"NV12") || fourcc == v4l2_fourcc(b"P010")
+}
+
+fn v4l2_enum_formats(fd: libc::c_int, buf_type: u32) -> Vec<u32> {
+    let mut formats = Vec::new();
+    for index in 0..32u32 {
+        let mut desc = [0u8; 64];
+        desc[0..4].copy_from_slice(&index.to_le_bytes());
+        desc[4..8].copy_from_slice(&buf_type.to_le_bytes());
+        // SAFETY: `desc` is a 64-byte `struct v4l2_fmtdesc` buffer for `VIDIOC_ENUM_FMT`.
+        let rc = unsafe { libc::ioctl(fd, V4L2_VIDIOC_ENUM_FMT as _, desc.as_mut_ptr()) };
+        if rc != 0 {
+            break;
+        }
+        let fourcc = u32::from_le_bytes(desc[44..48].try_into().expect("4-byte fourcc"));
+        formats.push(fourcc);
+    }
+    formats
+}
+
+fn probe_v4l2_codec_role(path: &Path) -> Option<(bool, bool)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let fd = file.as_raw_fd();
+    let mut cap = [0u8; 104];
+    // SAFETY: `cap` is a 104-byte `struct v4l2_capability` buffer for `VIDIOC_QUERYCAP`.
+    if unsafe { libc::ioctl(fd, V4L2_VIDIOC_QUERYCAP as _, cap.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let caps = u32::from_le_bytes(cap[84..88].try_into().expect("caps"));
+    let dcaps = u32::from_le_bytes(cap[88..92].try_into().expect("dcaps"));
+    let active = if caps & V4L2_CAP_DEVICE_CAPS != 0 {
+        dcaps
+    } else {
+        caps
+    };
+    if active & V4L2_CAP_VIDEO_M2M_MPLANE == 0 {
+        return None;
+    }
+    let out_fmts = v4l2_enum_formats(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    let cap_fmts = v4l2_enum_formats(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    let is_decoder = out_fmts.iter().copied().any(v4l2_is_compressed_video)
+        && cap_fmts.iter().copied().any(v4l2_is_raw_yuv);
+    let is_encoder = out_fmts.iter().copied().any(v4l2_is_raw_yuv)
+        && cap_fmts.iter().copied().any(v4l2_is_compressed_video);
+    if is_decoder || is_encoder {
+        Some((is_decoder, is_encoder))
+    } else {
+        None
+    }
+}
+
+fn expose_v4l2_codec_devices(root: &Path) {
+    let Ok(entries) = fs::read_dir("/sys/class/video4linux") else {
+        return;
+    };
+    let mut nodes: Vec<(u32, String)> = entries
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let num = name.strip_prefix("video")?.parse::<u32>().ok()?;
+            Some((num, name))
+        })
+        .collect();
+    nodes.sort_by_key(|(num, _)| *num);
+
+    let mut dec_bound = false;
+    let mut enc_bound = false;
+    for (_, name) in nodes {
+        if dec_bound && enc_bound {
+            break;
+        }
+        let host_path = PathBuf::from("/dev").join(&name);
+        let Ok((major, minor)) = auxiliary_graphics_device_numbers(&host_path) else {
+            continue;
+        };
+        let Some((is_decoder, is_encoder)) = probe_v4l2_codec_role(&host_path) else {
+            continue;
+        };
+        if is_decoder && !dec_bound {
+            let target = root.join("dev/droidloom-v4l2-dec");
+            match make_device_node(&target, "c", major, minor, "666") {
+                Ok(()) => {
+                    dec_bound = true;
+                    eprintln!("droidloom-supervisor: video-codec: exposed V4L2 decoder /dev/{name}");
+                }
+                Err(error) => {
+                    eprintln!("droidloom-supervisor: failed to expose V4L2 decoder {name}: {error}");
+                }
+            }
+        }
+        if is_encoder && !enc_bound {
+            let target = root.join("dev/droidloom-v4l2-enc");
+            match make_device_node(&target, "c", major, minor, "666") {
+                Ok(()) => {
+                    enc_bound = true;
+                    eprintln!("droidloom-supervisor: video-codec: exposed V4L2 encoder /dev/{name}");
+                }
+                Err(error) => {
+                    eprintln!("droidloom-supervisor: failed to expose V4L2 encoder {name}: {error}");
+                }
+            }
+        }
+    }
 }
 
 fn bind_boot_parameters(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
@@ -2253,7 +2403,11 @@ fn bind_adb_configuration(spec: &CellSpec, root: &Path) -> Result<(), Developmen
 
 // Application properties, tracing and host identity apply even without ADB
 // authentication keys. Product defaults load after all other partitions.
-fn bind_product_properties(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
+fn bind_product_properties(
+    spec: &CellSpec,
+    root: &Path,
+    identity: &crate::identity::Identity,
+) -> Result<(), DevelopmentError> {
     let target = ["product/etc/build.prop", "product/build.prop"]
         .into_iter()
         .map(|path| root.join(path))
@@ -2264,8 +2418,8 @@ fn bind_product_properties(spec: &CellSpec, root: &Path) -> Result<(), Developme
     let original = fs::read_to_string(&target)
         .map_err(|source| io_error("read Android product properties", source))?;
     let properties = crate::tracing::container_properties(&original);
-    let properties = crate::identity::product_properties(&properties, &crate::identity::host());
-    let properties = crate::app_properties::product_properties(&properties);
+    let properties = crate::identity::product_properties(&properties, identity);
+    let properties = crate::app_properties::product_properties(&properties, identity);
     let properties = spec.graphics_backend.product_properties(&properties);
     let source = spec.runtime_dir.join("android-product.prop");
     fs::write(&source, properties)

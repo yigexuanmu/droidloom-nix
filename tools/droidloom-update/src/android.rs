@@ -198,7 +198,15 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "hardware/interfaces",
+        "android/aosp-patches/0021-keymint-host-socket-channel.patch",
+    ),
+    (
+        "hardware/interfaces",
         "android/aosp-patches/0039-health-loop-no-wake-alarm.patch",
+    ),
+    (
+        "hardware/interfaces",
+        "android/aosp-patches/0044-health-example-declare-interface.patch",
     ),
     (
         "frameworks/av",
@@ -457,6 +465,10 @@ const PATCHES: &[(&str, &str)] = &[
         "android/aosp-patches/0021-minigbm-vram-images.patch",
     ),
     (
+        "external/minigbm",
+        "android/aosp-patches/0043-minigbm-msm-cached-coherent.patch",
+    ),
+    (
         "system/vold",
         "android/aosp-patches/0008-vold-preserve-shared-storage-submounts.patch",
     ),
@@ -507,6 +519,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/base",
         "android/framework/0012-droidloom-host-wake-alarms.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0013-droidloom-host-owns-low-battery.patch",
     ),
 ];
 #[derive(Serialize, Deserialize)]
@@ -1008,6 +1024,7 @@ pub fn build_targets(
         "android/haptics",
         "android/location",
         "android/camera",
+        "android/media",
         "android/authentication",
         "android/wifi",
         "android/lmkd-compat",

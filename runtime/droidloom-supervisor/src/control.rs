@@ -53,6 +53,8 @@ mod host_lock;
 
 #[path = "fprintd_relay.rs"]
 mod fprintd_relay;
+#[path = "keymint_relay.rs"]
+mod keymint_relay;
 #[path = "power_relay.rs"]
 mod power_relay;
 
@@ -315,6 +317,10 @@ pub enum ApplicationAction {
     ClearData,
     /// Open Android's own settings screen for it.
     Settings,
+    /// Let it run in the background, as Android's "Optimized".
+    AllowBackground,
+    /// Keep it from running in the background, as Android's "Restricted".
+    RestrictBackground,
 }
 
 impl ApplicationAction {
@@ -325,6 +331,8 @@ impl ApplicationAction {
             Self::ClearCache => "clear_cache",
             Self::ClearData => "clear_data",
             Self::Settings => "settings",
+            Self::AllowBackground => "allow_background",
+            Self::RestrictBackground => "restrict_background",
         }
     }
 }
@@ -401,6 +409,10 @@ pub struct ApplicationDetails {
     pub data_bytes: u64,
     /// Bytes of cache.
     pub cache_bytes: u64,
+    /// It may run in the background.
+    pub background: bool,
+    /// Android keeps it running in the background; it cannot be restricted.
+    pub background_fixed: bool,
 }
 
 /// A package's busy threads, as the host numbers them, and the cycle
@@ -527,6 +539,8 @@ struct ActiveCell {
     /// Tells Android's keyguard whether the host session is locked.
     _host_lock: Option<host_lock::Watch>,
     _fprintd_relay: Option<host_lock::Watch>,
+    /// Relays KeyMint CBOR frames to the host TEE proxy when present.
+    _keymint_relay: Option<host_lock::Watch>,
     /// Gives the floors of Android's power HAL with Denial's.
     _power_relay: Option<host_lock::Watch>,
     /// Answers Android's credential prompts with the host's screen lock.
@@ -709,6 +723,7 @@ impl Daemon {
         }
 
         recover_development_cell(&spec).map_err(development_error)?;
+        let keymint_relay = keymint_relay::start(&spec);
         let cell = start_development_cell(spec_path, &spec, &self.config.supervisor)
             .map_err(development_error)?;
         let diagnostics = diagnostics::serve(&spec, cell.host_pid(), &self.config.socket);
@@ -721,6 +736,7 @@ impl Daemon {
             _media: media_scan::start(&spec, spec_path, &self.config.supervisor),
             _host_lock: host_lock::start(&spec),
             _fprintd_relay: fprintd_relay::start(&spec),
+            _keymint_relay: keymint_relay,
             _power_relay: power_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
             _diagnostics: diagnostics,
@@ -2597,6 +2613,22 @@ mod tests {
                 action: ApplicationAction::ClearCache,
             }
         );
+        for action in [
+            ApplicationAction::AllowBackground,
+            ApplicationAction::RestrictBackground,
+        ] {
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"command":"application_action","package":"org.example","user":0,"action":"{}"}}"#,
+                    action.wire()
+                )),
+                ControlRequest::ApplicationAction {
+                    package: "org.example".into(),
+                    user: 0,
+                    action,
+                }
+            );
+        }
         assert_eq!(parse(r#"{"command":"display"}"#), ControlRequest::Display);
         let display = DisplayDensity {
             dpi: 360,
