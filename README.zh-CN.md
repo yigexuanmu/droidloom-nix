@@ -297,6 +297,12 @@ store 路径，包括：
   `credential.sock`、`location.sock`、`brightness.sock`），
 - presenter 单元上的 `ConditionEnvironment = "!XDG_SESSION_TYPE=x11"` 和
   `After = graphical-session.target`，与上游自 release 60 起一致，
+- presenter 单元上的 `Requires = droidloom-audio.socket droidloom-gpu.socket
+  droidloom-devices.socket`（release 65）：Android 在启动时绑定并持有各端点
+  的套接字文件，套接字单元重启时 cell 随之重启，避免 Android 留在失效的套接字上，
+- GPU server 单元上的 `ExecStartPre = "+…/droidloom-gpu-server
+  --prepare-devices"`（release 65）：`+` 让 NVIDIA 驱动能在不受
+  `NoNewPrivileges` 限制的情况下创建一次设备文件，使转发在全新启动时即可工作，
 - 带 5 分钟熔断的崩溃恢复单元，
 - `droidloomd` 与 presenter 上的 `restartIfChanged = false`，与上游 NixOS 模块
   一致：`nixos-rebuild switch` 不能拆掉正在运行的 Android 会话。更新会在

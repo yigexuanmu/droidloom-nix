@@ -219,10 +219,16 @@ let
       ];
       wants = [
         "droidloom-applications.service"
+        "droidloom-recovery.service"
+      ];
+      # Release 65: Android holds each endpoint's socket file, bound in at
+      # start. A restarted socket unit makes a new file Android never sees, so
+      # the presenter requires its socket units and a socket restart restarts
+      # the cell with it (upstream #114).
+      requires = [
         "droidloom-audio.socket"
         "droidloom-gpu.socket"
         "droidloom-devices.socket"
-        "droidloom-recovery.service"
       ];
       wantedBy = lib.optionals cfg.autoStart [ "graphical-session.target" ];
       unitConfig = {
@@ -347,6 +353,12 @@ let
       requires = [ "droidloom-gpu.socket" ];
       serviceConfig = {
         EnvironmentFile = "/etc/droidloom/runtime.env";
+        # Release 65 (#113): NVIDIA's driver creates its device files on first
+        # use through setuid nvidia-modprobe, which NoNewPrivileges stops.
+        # "+" runs this one preparation step without it, so a fresh boot needs
+        # nothing else to have touched the GPU; the server keeps
+        # NoNewPrivileges.
+        ExecStartPre = "+${droidloom}/bin/droidloom-gpu-server --prepare-devices";
         ExecStart = "${droidloom}/bin/droidloom-gpu-server";
         Restart = "on-failure";
         RestartSec = 1;

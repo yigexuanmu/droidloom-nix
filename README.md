@@ -341,6 +341,13 @@ The system service `droidloomd.service` and the user session units mirror
 - `ConditionEnvironment = "!XDG_SESSION_TYPE=x11"` and
   `After = graphical-session.target` on the presenter unit, as upstream
   ships them since release 60,
+- `Requires = droidloom-audio.socket droidloom-gpu.socket
+  droidloom-devices.socket` on the presenter unit (release 65): Android
+  holds each socket file bound in at start, so restarting a socket unit
+  restarts the cell with it instead of leaving Android on a dead socket,
+- `ExecStartPre = "+…/droidloom-gpu-server --prepare-devices"` on the GPU
+  server unit (release 65): the `+` lets NVIDIA's driver create its device
+  files once without `NoNewPrivileges`, so forwarding works on a fresh boot,
 - the crash-recovery unit with its 5-minute circuit breaker,
 - `restartIfChanged = false` on `droidloomd` and the presenter, as upstream's
   NixOS module sets it: a `nixos-rebuild switch` must not tear down a running
