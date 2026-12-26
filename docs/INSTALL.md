@@ -1,7 +1,7 @@
 # Install Droidloom
 
-This guide covers the preview packages for Arch Linux, Ubuntu, Debian, Fedora and
-NixOS on x86_64, and for Arch Linux ARM on aarch64. They are all in the
+This guide covers the preview packages for Arch Linux, Ubuntu, Debian, Fedora,
+openSUSE and NixOS on x86_64, and for Arch Linux ARM on aarch64. They are all in the
 [packages release](https://github.com/denialwm/droidloom/releases/tag/packages). To
 produce the packages yourself, follow [BUILDING.md](BUILDING.md), then return
 here.
@@ -9,7 +9,7 @@ here.
 ## 1. Check prerequisites
 
 - An x86_64 machine running Arch Linux, Ubuntu 24.04, Debian 13, Fedora 44 or
-  NixOS 26.05 (or newer), or an aarch64 machine running Arch Linux ARM.
+  NixOS 26.05 (or newer) or openSUSE Tumbleweed, or an aarch64 machine running Arch Linux ARM.
 - A Wayland desktop. Ubuntu picks an X11 session on some NVIDIA machines: choose
   the Wayland one from the gear on the login screen.
 - An AMD, Intel or NVIDIA GPU, or on aarch64 a Qualcomm Adreno through the
@@ -51,29 +51,33 @@ The script adds
 --needed droidloom-runtime droidloom-image` (with `droidloom-gapps` for
 `--gapps`), with pacman's normal confirmation. This performs a full system upgrade to avoid partial Arch upgrades.
 Run the same script again to update, or use your normal `sudo pacman -Syu`.
-The initial repository publishes **unsigned packages over HTTPS**; `SigLevel =
-Never` applies only to `[droidloom]`. Other repositories keep their signing policy.
-Pages serves the package database; GitHub Releases serves the package archives.
+The repository is signed with the same key as the Ubuntu, Debian and Fedora
+ones (`AE4108FA5E91E26BE0EE331E0F5B3AD16E023091`): the script adds it to pacman's
+keyring with `pacman-key --add` and `--lsign-key`, and `SigLevel = Required`
+checks the database and every package. Running the script again moves a
+configuration from before signing over. Pages serves the package database; GitHub Releases serves the package archives.
 On Arch Linux ARM (aarch64) the same script points pacman at the aarch64
 repository.
 
-To add the repository by hand instead, put this at the end of `/etc/pacman.conf`,
-then run `sudo pacman -Syu droidloom-runtime droidloom-image`:
+To add the repository by hand instead, add the key that `install.sh` carries
+(`sudo pacman-key --add KEYFILE`, then `sudo pacman-key --lsign-key
+AE4108FA5E91E26BE0EE331E0F5B3AD16E023091`), put this at the end of
+`/etc/pacman.conf`, then run `sudo pacman -Syu droidloom-runtime droidloom-image`:
 
 ```ini
 [droidloom]
-SigLevel = Never
+SigLevel = Required
 Server = https://denialwm.github.io/droidloom/$arch
 CacheServer = https://github.com/denialwm/droidloom/releases/download/packages
 ```
 
-### Ubuntu, Debian and Fedora
+### Ubuntu, Debian, Fedora and openSUSE
 
 The script adds a signed repository and installs `droidloom-runtime` and
-`droidloom-image` from it with APT or DNF. Updates come with `sudo apt upgrade` or
-`sudo dnf upgrade`. Everything below works as on Arch; where a command names
-pacman, use `apt install`, `apt remove`, `dnf install` or `dnf remove` with the same
-package names.
+`droidloom-image` from it with APT, DNF or zypper. Updates come with
+`sudo apt upgrade`, `sudo dnf upgrade` or `sudo zypper dup`. Everything below works
+as on Arch; where a command names pacman, use `install` or `remove` of `apt`, `dnf`
+or `zypper` with the same package names.
 
 To add the repository by hand instead, first check that the key's fingerprint is
 `AE41 08FA 5E91 E26B E0EE 331E 0F5B 3AD1 6E02 3091`:
@@ -112,6 +116,24 @@ repo_gpgcheck=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-droidloom
 END
 sudo dnf install droidloom-runtime droidloom-image
+```
+
+On openSUSE, where zypper finds the packages through the mirror list:
+
+```console
+sudo install -D -m 644 denial-repo-key.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-droidloom
+sudo rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-droidloom
+sudo tee /etc/zypp/repos.d/droidloom.repo <<'END'
+[droidloom]
+name=Droidloom
+mirrorlist=https://denialwm.github.io/droidloom/rpm/x86_64/mirrorlist
+enabled=1
+autorefresh=1
+gpgcheck=0
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-droidloom
+END
+sudo zypper install droidloom-runtime droidloom-image
 ```
 
 Add `droidloom-gapps` to the last command for Google apps.
@@ -163,22 +185,45 @@ Store, for both architectures, about 500 MiB to download. `sh install.sh
 --gapps` installs it; on an existing installation, `sudo pacman -S
 droidloom-gapps` does the same. Pacman upgrades it with the rest of Droidloom.
 
-Google apps must be there before Android first starts on its storage. On a new
-installation, or one where Android has never started, installing the package
-is all it takes. Where Android already started without them, the package says
-so and leaves that storage alone. To start over with Google apps there:
+Google apps start with Android's storage and stay with it: they can neither
+join storage where Android already started nor leave it. On a new installation,
+or one where Android has never started, installing the package is all it takes.
+Where Android already started, the package says so and leaves that storage
+alone. To start over on new storage, with Google apps:
 
 ```console
-droidloomctl stop
-sudo mv /var/lib/droidloom/users/$(id -u)/data /var/lib/droidloom/users/$(id -u)/data-before-gapps
 sudo pacman -S droidloom-gapps
-droidloomctl start
+droidloomctl reset-data
 ```
 
-The old storage stays in `data-before-gapps`; `droidloomctl backup` before the
-move keeps a copy of it as an archive too.
+or without them:
+
+```console
+sudo pacman -R droidloom-gapps
+droidloomctl reset-data
+```
+
+`reset-data` asks for administrator rights, stops Droidloom, renames the
+storage to `DATA_DIR.before-reset-DATE` and sets up new, empty storage, with
+Google apps when `droidloom-gapps` is installed. Droidloom starts again on it
+if it was running. Android's apps, their data and accounts stay in the renamed
+folder, never deleted: `droidloomctl backup` before the reset keeps a copy as
+an archive too, which `restore` can bring back later. The renamed folder keeps
+taking its space until you delete it.
 
 `droidloom-base` comes with them as a dependency.
+
+When the Play Store says the device is not certified, register this Android
+with Google:
+
+```console
+droidloomctl google-id
+```
+
+It prints the ID Google asks for, the page to register it on and what to do
+after. Google assigns the ID once Play services has reached it: if there is none
+yet, the command says so. Droidloom has to be running. The ID belongs to your
+Android, so leave it out of screenshots and bug reports.
 
 For locally built packages, put one matching set in a directory and run:
 
@@ -483,7 +528,8 @@ sudo droidloomctl restore ~/android-backup.tar.zst
 
 A backup holds all of Android's storage: apps, their data, accounts and the
 emulated storage. It leaves out the host folders shared into Android, which are
-ordinary files in your home. Android stops while the backup is written and
+ordinary files in your home, and what apps keep in their `cache` folders,
+which Android itself clears when storage runs low. Android stops while the backup is written and
 starts again after. The file is a zstd-compressed tar whose first member lists
 every entry with its owner, permissions, ACLs, extended attributes and SHA-256.
 `backup` never overwrites an existing file; `-` writes to standard output, so
@@ -494,6 +540,10 @@ ssh phone droidloomctl backup - > android-backup.tar.zst
 ssh phone sudo droidloomctl restore - < android-backup.tar.zst
 ```
 
+To start over on new, empty storage instead, `droidloomctl reset-data`
+renames the current storage to `DATA_DIR.before-reset-DATE`; see
+[Google apps](#google-apps).
+
 `restore` needs root. It unpacks next to the current storage, checks every
 entry against the list, and only then puts it in place. The storage it replaces
 is renamed to `DATA_DIR.before-restore-DATE`, never deleted: remove it once the
@@ -501,6 +551,15 @@ restored apps and accounts work. A damaged or incomplete archive is refused and
 the current storage stays as it was. Restore on the Droidloom release that
 wrote the backup: Android's keys can fail to unlock on a different release,
 and `restore` warns when the releases differ.
+
+Android deletes every app, and its data, that its list of installed apps does
+not name. Droidloom never lets it do that over a damaged list. It keeps older
+copies of the list and reads the newest good one. When no copy can be read,
+Droidloom stops before any app or its data is changed and says so: put a backup
+back with `restore`, or restart `droidloomd` and start Droidloom again to have
+Android read the list once more. Apps and data that a readable list does not
+name are moved to `DATA_DIR/data/droidloom-set-aside`, never deleted. That
+folder keeps taking its space until you delete it.
 
 For launch failures, collect diagnostics before restarting:
 

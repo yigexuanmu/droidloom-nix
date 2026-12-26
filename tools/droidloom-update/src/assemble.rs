@@ -568,16 +568,21 @@ pub fn assemble_artifacts(
         )?;
     }
     let vendor = product.join("vendor.img");
+    let vendor_raw = images.join("vendor.raw.img");
     let mut magic = [0; 4];
     use std::io::Read;
     fs::File::open(&vendor)?.read_exact(&mut magic)?;
     if magic == [0x3a, 0xff, 0x26, 0xed] {
-        run(Command::new("simg2img")
-            .arg(&vendor)
-            .arg(images.join("vendor.raw.img")))?;
+        run(Command::new("simg2img").arg(&vendor).arg(&vendor_raw))?;
     } else {
-        copy(&vendor, &images.join("vendor.raw.img"))?;
+        copy(&vendor, &vendor_raw)?;
     }
+    // The build sizes the vendor partition at 1 GiB around well under 100 MiB
+    // of files. The cell mounts it read-only, so the free space only takes
+    // disk on hosts whose file system stores the zeros. Shrink the file system
+    // to its contents; resize2fs truncates the file with it.
+    run(Command::new("e2fsck").args(["-f", "-n"]).arg(&vendor_raw))?;
+    run(Command::new("resize2fs").arg("-M").arg(&vendor_raw))?;
     for name in [
         "system/droidloomd.service",
         "user/droidloom.service",
@@ -595,6 +600,11 @@ pub fn assemble_artifacts(
             &payload.join("usr/lib/systemd").join(name),
         )?;
     }
+    // The supervisor asks polkit with it where the desktop has no Denial sheet.
+    copy(
+        &repo.join("packaging/org.droidloom.confirm-credential.policy"),
+        &payload.join("usr/share/polkit-1/actions/org.droidloom.confirm-credential.policy"),
+    )?;
     Ok(())
 }
 
@@ -775,6 +785,7 @@ fn preserve_settings(spec: &mut Value, existing: &Value, uid: u32) -> Result<()>
         "subordinate_uids",
         "subordinate_gids",
         "shared_storage_directories",
+        "share_user_folders",
     ] {
         if let Some(value) = existing.get(field) {
             spec[field] = value.clone();
@@ -788,14 +799,15 @@ mod tests {
     use super::*;
     #[test]
     fn update_keeps_personal_state_but_replaces_runtime_mappings() {
-        let existing = json!({"host_uid":1000,"data_dir":"/var/lib/droidloom/custom-data","shared_storage_directories":[{"source":"/home/test/Downloads"}],"android_file_overrides":["old"]});
-        let mut candidate = json!({"android_file_overrides":["new"]});
+        let existing = json!({"host_uid":1000,"data_dir":"/var/lib/droidloom/custom-data","shared_storage_directories":[{"source":"/home/test/Downloads"}],"share_user_folders":false,"android_file_overrides":["old"]});
+        let mut candidate = json!({"share_user_folders":true,"android_file_overrides":["new"]});
         preserve_settings(&mut candidate, &existing, 1000).unwrap();
         assert_eq!(candidate["data_dir"], existing["data_dir"]);
         assert_eq!(
             candidate["shared_storage_directories"],
             existing["shared_storage_directories"]
         );
+        assert_eq!(candidate["share_user_folders"], json!(false));
         assert_eq!(candidate["android_file_overrides"], json!(["new"]));
         assert!(preserve_settings(&mut candidate, &existing, 1001).is_err());
     }

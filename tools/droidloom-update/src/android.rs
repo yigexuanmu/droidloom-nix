@@ -422,6 +422,10 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
+        "android/surfaceflinger/0049-droidloom-widget-frame-lanes.patch",
+    ),
+    (
+        "frameworks/native",
         "android/inputflinger/0001-application-token-targeted-injection.patch",
     ),
     (
@@ -446,11 +450,23 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
+        "android/inputflinger/0007-droidloom-host-stylus.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/inputflinger/0008-droidloom-side-by-side-activities.patch",
+    ),
+    (
+        "frameworks/native",
         "android/aosp-patches/0023-egl-multifile-cache-value-size.patch",
     ),
     (
         "frameworks/native",
         "android/aosp-patches/0040-installd-ignore-shared-folders.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/aosp-patches/0047-installd-set-app-data-aside.patch",
     ),
     (
         "",
@@ -467,6 +483,14 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "external/minigbm",
         "android/aosp-patches/0043-minigbm-msm-cached-coherent.patch",
+    ),
+    (
+        "external/minigbm",
+        "android/aosp-patches/0045-minigbm-xe-dg2.patch",
+    ),
+    (
+        "external/minigbm",
+        "android/aosp-patches/0046-minigbm-amdgpu-yv12-gfx10-3.patch",
     ),
     (
         "system/vold",
@@ -523,6 +547,22 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/base",
         "android/framework/0013-droidloom-host-owns-low-battery.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0014-droidloom-non-wakeup-widget-alarms.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0015-droidloom-host-credential-confirmation.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0016-droidloom-keep-app-data.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0017-droidloom-client-windowing-mode.patch",
     ),
 ];
 #[derive(Serialize, Deserialize)]
@@ -590,7 +630,42 @@ impl Projection {
         for original in self.originals.iter().filter(|o| !o.directory) {
             self.stabilize(&original.path)?;
         }
-        self.restore_directory_times()
+        self.stabilize_directories()
+    }
+    /// Soong looks for source files again only in directories whose timestamp
+    /// changed. One gets a new timestamp when its entries differ from the last
+    /// build's, so a file a patch adds is found once and costs nothing after.
+    fn stabilize_directories(&self) -> Result<()> {
+        for original in self.originals.iter().filter(|o| o.directory) {
+            let (Some(modified), true) = (original.modified, original.path.is_dir()) else {
+                continue;
+            };
+            let cache = self.cache(&original.path)?.join(".entries");
+            let mut entries = fs::read_dir(&original.path)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort();
+            let adds_nothing = !self
+                .originals
+                .iter()
+                .any(|o| !o.directory && o.bytes.is_none() && o.path.starts_with(&original.path));
+            let first = !cache.exists();
+            write(&cache, format!("{entries:?}"))?;
+            if first && adds_nothing {
+                fs::File::open(&cache)?.set_modified(modified)?;
+            }
+            fs::File::open(&original.path)?.set_modified(fs::metadata(&cache)?.modified()?)?;
+        }
+        Ok(())
+    }
+    /// What the last build saw of `path`, whose timestamp the next one reuses.
+    fn cache(&self, path: &Path) -> Result<PathBuf> {
+        Ok(self
+            .journal
+            .parent()
+            .ok_or("journal lacks parent")?
+            .join("projection-cache")
+            .join(path.strip_prefix("/").unwrap_or(path)))
     }
     fn restore_directory_times(&self) -> Result<()> {
         for original in self.originals.iter().filter(|o| o.directory) {
@@ -604,12 +679,7 @@ impl Projection {
         if !path.is_file() {
             return Ok(());
         }
-        let cache = self
-            .journal
-            .parent()
-            .ok_or("journal lacks parent")?
-            .join("projection-cache")
-            .join(path.strip_prefix("/").unwrap_or(path));
+        let cache = self.cache(path)?;
         // Content comparison is for incremental builds, not artifact verification.
         // Reusing the cached timestamp prevents patch application from invalidating Ninja.
         write(&cache, fs::read(path)?)?;
@@ -1069,7 +1139,11 @@ pub fn build_targets(
         format!("#define DROIDLOOM_MESA_IDENTITY \"{identity}\"\n"),
     )?;
     for name in PANFROST_PATCHES {
-        p.patch(source, "vendor/droidloom/mesa3d", &repo.join("android/aosp-patches").join(name))?;
+        p.patch(
+            source,
+            "vendor/droidloom/mesa3d",
+            &repo.join("android/aosp-patches").join(name),
+        )?;
     }
     let cross = mesa.join("android/mesa3d_cross.mk");
     let cross_text = fs::read_to_string(&cross)?;
@@ -1077,12 +1151,25 @@ pub fn build_targets(
     if !cross_text.contains(python_assignment) {
         return fail("Mesa Python build projection no longer matches its pinned source");
     }
+    // AOSP's make adds -DANDROID_STRICT to every module outside external/,
+    // and Mesa sits in vendor/. Meson's android-strict option decides
+    // instead: arm64 keeps its default (strict), x86_64 turns it off so
+    // RADV reports Vulkan 1.4 and its video extensions.
+    let cflags_assignment = "$(MESON_GEN_FILES_TARGET): PRIVATE_CFLAGS := $(my_cflags)";
+    if !cross_text.contains(cflags_assignment) {
+        return fail("Mesa C flags projection no longer matches its pinned source");
+    }
     p.put(
         &cross,
-        cross_text.replace(
-            python_assignment,
-            &format!("MESA3D_PYTHONPATH := {}", work.join("python").display()),
-        ),
+        cross_text
+            .replace(
+                python_assignment,
+                &format!("MESA3D_PYTHONPATH := {}", work.join("python").display()),
+            )
+            .replace(
+                cflags_assignment,
+                "$(MESON_GEN_FILES_TARGET): PRIVATE_CFLAGS := $(filter-out -DANDROID_STRICT,$(my_cflags))",
+            ),
     )?;
     p.put(
         &vendor.join("android/prebuilts/framework-res.apk"),
@@ -1379,6 +1466,37 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_looks_changed_only_when_a_patch_adds_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, journal) = (
+            root.path().join("source"),
+            root.path().join("state/journal"),
+        );
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        write(&source.join("a.java"), b"a").unwrap();
+        let reset = || fs::File::open(&source).unwrap().set_modified(old).unwrap();
+        reset();
+        let build = |files: &[&str]| {
+            let mut projection = Projection::new(journal.clone()).unwrap();
+            for file in files {
+                projection.put(&source.join(file), b"patched").unwrap();
+            }
+            projection.stabilize_all().unwrap();
+            let seen = time(&source);
+            projection.restore().unwrap();
+            assert_eq!(time(&source), old);
+            seen
+        };
+        assert_eq!(build(&["a.java"]), old);
+        let added = build(&["a.java", "new.java"]);
+        assert!(added > old);
+        assert_eq!(build(&["a.java", "new.java"]), added);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(build(&["a.java"]) > added);
+    }
+
+    #[test]
     fn retired_service_is_pruned_from_incremental_products_without_removing_neighbors() {
         let root = tempfile::tempdir().unwrap();
         let retired = RETIRED_VENDOR_FILES;
@@ -1511,7 +1629,7 @@ mod tests {
         assert_eq!(fs::read(d.path().join("result")).unwrap(), b"changed patch");
     }
     #[test]
-    fn patched_directories_keep_their_timestamps() {
+    fn patched_directories_look_the_same_in_every_build() {
         let d = tempfile::tempdir().unwrap();
         let source = d.path().join("source");
         fs::create_dir_all(&source).unwrap();
@@ -1530,10 +1648,17 @@ mod tests {
         p.patch(&source, "", &patch).unwrap();
         p.stabilize_all().unwrap();
         assert_eq!(fs::read(source.join("created")).unwrap(), b"new\n");
-        assert_eq!(time(), old);
+        // The added file is new to the build once; the next build sees the
+        // same timestamp, so Mesa is not built again.
+        let first = time();
+        assert!(first > old);
         p.restore().unwrap();
         assert!(!source.join("created").exists());
         assert_eq!(time(), old);
+        p.patch(&source, "", &patch).unwrap();
+        p.stabilize_all().unwrap();
+        assert_eq!(time(), first);
+        p.restore().unwrap();
     }
     #[test]
     fn restoration_preserves_original_and_removes_created_file() {

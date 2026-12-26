@@ -31,7 +31,10 @@ mod apk;
 #[path = "framework_control.rs"]
 mod framework_control;
 pub use framework_control::subscribe_applications;
-use framework_control::{framework_request, launch_in_cell, set_dpi_in_cell};
+use framework_control::{framework_request, launch_in_cell, set_dpi_in_cell, write_pending};
+
+#[path = "app_list.rs"]
+mod app_list;
 
 #[path = "control_progress.rs"]
 mod progress;
@@ -64,11 +67,22 @@ mod credential_prompt;
 #[path = "ui_mode.rs"]
 mod ui_mode;
 
+#[path = "time_zone.rs"]
+mod time_zone;
+
 #[path = "cpu_floor.rs"]
 mod cpu_floor;
 
 #[path = "games_driver.rs"]
 mod games_driver;
+
+#[path = "google_registration.rs"]
+mod google_registration;
+#[path = "hwui_renderer.rs"]
+mod hwui_renderer;
+
+#[path = "keep_running.rs"]
+mod keep_running;
 
 use progress::{LOG_HINT, Reporter};
 
@@ -257,6 +271,11 @@ pub enum ControlRequest {
         /// Dark when true, light otherwise.
         night: bool,
     },
+    /// Sync the host's sRGB accent color (`0xRRGGBB`) into Android's Material You palette.
+    SetAccentColor {
+        /// 24-bit sRGB color (`0x000000..=0xFFFFFF`).
+        srgb: u32,
+    },
     /// Read the OpenGL driver games start with.
     GamesDriver,
     /// Keep an OpenGL driver for games; each takes it when it next starts.
@@ -264,6 +283,15 @@ pub enum ControlRequest {
         /// The driver.
         driver: GlDriver,
     },
+    /// Read how apps draw.
+    Renderer,
+    /// Keep how apps draw; each takes it when it next starts.
+    SetRenderer {
+        /// The choice.
+        renderer: HwuiRenderer,
+    },
+    /// Read the ID Google registers this Android by.
+    GoogleId,
 }
 
 /// An OpenGL driver for Android apps.
@@ -274,6 +302,27 @@ pub enum GlDriver {
     Angle,
     /// Mesa's own OpenGL driver.
     Mesa,
+}
+
+/// How Android apps draw (HWUI).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwuiRenderer {
+    /// Vulkan where the boot probe finds its requirements met, else OpenGL.
+    Automatic,
+    /// OpenGL.
+    Opengl,
+    /// Vulkan.
+    Vulkan,
+}
+
+/// How apps draw: the choice and what it gives apps starting now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RendererState {
+    /// The choice.
+    pub choice: HwuiRenderer,
+    /// Apps starting now draw with Vulkan, else with OpenGL.
+    pub vulkan: bool,
 }
 
 /// Coarse lifecycle state exposed to users and session integration.
@@ -321,6 +370,12 @@ pub enum ApplicationAction {
     AllowBackground,
     /// Keep it from running in the background, as Android's "Restricted".
     RestrictBackground,
+    /// Keep its task running while a compositor other than Denial hides its
+    /// window, as Hyprland does on a hidden workspace. Droidloom keeps this
+    /// on the host, not in Android.
+    KeepRunning,
+    /// Stop its task while its window is hidden, as by default.
+    StopWhenHidden,
 }
 
 impl ApplicationAction {
@@ -333,6 +388,8 @@ impl ApplicationAction {
             Self::Settings => "settings",
             Self::AllowBackground => "allow_background",
             Self::RestrictBackground => "restrict_background",
+            Self::KeepRunning => "keep_running",
+            Self::StopWhenHidden => "stop_when_hidden",
         }
     }
 }
@@ -413,6 +470,15 @@ pub struct ApplicationDetails {
     pub background: bool,
     /// Android keeps it running in the background; it cannot be restricted.
     pub background_fixed: bool,
+    /// Its task keeps running while its window is hidden, as droidloomd
+    /// keeps it on the host; Android does not say.
+    #[serde(default)]
+    pub keep_running: bool,
+    /// The store that installed it, as Android records it (`com.android.vending`,
+    /// `com.aurora.store`...); none for the system image, adb or an APK opened
+    /// in the package installer.
+    #[serde(default)]
+    pub installer: Option<String>,
 }
 
 /// A package's busy threads, as the host numbers them, and the cycle
@@ -470,6 +536,12 @@ pub struct ControlResponse {
     /// The OpenGL driver games start with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub games_driver: Option<GlDriver>,
+    /// How apps draw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<RendererState>,
+    /// The ID Google registers this Android by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_id: Option<String>,
 }
 
 impl ControlResponse {
@@ -494,6 +566,8 @@ impl ControlResponse {
             application: None,
             display: None,
             games_driver: None,
+            renderer: None,
+            google_id: None,
         }
     }
 }
@@ -547,6 +621,8 @@ struct ActiveCell {
     _credential_prompts: Option<host_lock::Watch>,
     /// Answers log requests while the daemon waits for Android.
     _diagnostics: Option<host_lock::Watch>,
+    /// Keeps Android's time zone on the host's.
+    _time_zone: Option<time_zone::TimeZoneWatch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -557,12 +633,36 @@ impl ActiveCell {
         self.ready_init.set(Some(pid));
         Ok(pid)
     }
+
+    /// Android's processes are killed, so what it still holds back is written
+    /// first, and the storage is on the disk before the stop is over: a host
+    /// that loses power right after finds it complete.
+    fn stop(&mut self) -> Result<(), ControlError> {
+        if let Some(init) = self.ready_init.get()
+            && let Err(error) = write_pending(init)
+        {
+            eprintln!("droidloomd: stopping Android without its last package changes: {error}");
+        }
+        self.cell.stop().map_err(development_error)?;
+        fs::File::open(&self.spec.data_dir)
+            .and_then(|storage| {
+                // SAFETY: the descriptor stays open for the call.
+                match unsafe { libc::syncfs(storage.as_raw_fd()) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            })
+            .map_err(|source| io_error("write Android's storage to the disk", source))
+    }
 }
 
 struct Daemon {
     config: DaemonConfig,
     active: Option<ActiveCell>,
     last_exit: Option<String>,
+    /// Android stopped on a lost app list. It starts again only on other
+    /// storage, or after a restart of droidloomd.
+    app_list_lost: bool,
     progress: Reporter,
     /// CPU floors by package and Android user.
     floors: std::collections::HashMap<(String, u32), PackageFloors>,
@@ -592,6 +692,7 @@ impl Daemon {
             config,
             active: None,
             last_exit: None,
+            app_list_lost: false,
             progress: Reporter::default(),
             floors: std::collections::HashMap::new(),
         }
@@ -642,12 +743,14 @@ impl Daemon {
             ControlRequest::Restart { spec } => self.restart(peer_uid, &spec),
             ControlRequest::Status => self.status(peer_uid),
             ControlRequest::WaitReady => {
-                self.require_active_cell(peer_uid, None).and_then(|active| {
-                    // Explicit readiness requests recheck a possible system_server restart.
-                    active.ready_init.set(None);
-                    active.ready_init(&self.progress)?;
-                    Ok(self.success("Droidloom is running; Android is ready"))
-                })
+                self.require_active_cell(peer_uid, None)
+                    .and_then(|active| {
+                        // Explicit readiness requests recheck a possible system_server restart.
+                        active.ready_init.set(None);
+                        active.ready_init(&self.progress)?;
+                        Ok(self.success("Droidloom is running; Android is ready"))
+                    })
+                    .or_else(|error| self.stop_without_app_list(error))
             }
             ControlRequest::Diagnostics {
                 package,
@@ -680,8 +783,12 @@ impl Daemon {
             ControlRequest::Display => self.display(peer_uid),
             ControlRequest::SetDpi { spec, dpi } => self.set_dpi(peer_uid, &spec, dpi),
             ControlRequest::SetNightMode { night } => self.set_night_mode(peer_uid, night),
+            ControlRequest::SetAccentColor { srgb } => self.set_accent_color(peer_uid, srgb),
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
+            ControlRequest::Renderer => self.renderer(peer_uid),
+            ControlRequest::SetRenderer { renderer } => self.set_renderer(peer_uid, renderer),
+            ControlRequest::GoogleId => self.google_id(peer_uid),
             ControlRequest::Stats => self.stats(peer_uid),
             ControlRequest::CpuFloor {
                 package,
@@ -722,7 +829,21 @@ impl Daemon {
             )));
         }
 
+        if self.app_list_lost
+            && let Some(reason) = app_list::lost(&spec.data_dir)
+        {
+            return Err(ControlError::Invalid(reason));
+        }
+        self.app_list_lost = false;
         recover_development_cell(&spec).map_err(development_error)?;
+        app_list::clear(&spec.data_dir)
+            .map_err(|source| io_error("clear the last start's app list report", source))?;
+        if let Some(folder) = app_list::set_aside(&spec.data_dir) {
+            eprintln!(
+                "droidloomd: apps or data Android did not recognize are kept in {}",
+                folder.display()
+            );
+        }
         let keymint_relay = keymint_relay::start(&spec);
         let cell = start_development_cell(spec_path, &spec, &self.config.supervisor)
             .map_err(development_error)?;
@@ -740,6 +861,7 @@ impl Daemon {
             _power_relay: power_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
             _diagnostics: diagnostics,
+            _time_zone: time_zone::start(&spec),
         });
         self.last_exit = None;
         Ok(self.success(format!("started cell {}", spec.id())))
@@ -751,9 +873,27 @@ impl Daemon {
         };
         authorize_uid(peer_uid, active.spec.host_uid)?;
         let mut active = self.active.take().expect("active cell was just checked");
-        active.cell.stop().map_err(development_error)?;
+        active.stop()?;
         self.last_exit = None;
         Ok(self.success(format!("stopped cell {}", active.spec.id())))
+    }
+
+    /// Android's core process ends its boot again and again on a lost app
+    /// list, so the cell stops. Any other `error` stays as it is.
+    fn stop_without_app_list(
+        &mut self,
+        error: ControlError,
+    ) -> Result<ControlResponse, ControlError> {
+        let lost = self
+            .active
+            .as_ref()
+            .is_some_and(|active| app_list::lost(&active.spec.data_dir).is_some());
+        if lost && let Some(mut active) = self.active.take() {
+            self.app_list_lost = true;
+            self.last_exit = Some(error.to_string());
+            active.stop()?;
+        }
+        Err(error)
     }
 
     fn restart(
@@ -980,6 +1120,8 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            renderer: None,
+            google_id: None,
         })
     }
 
@@ -1017,6 +1159,8 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            renderer: None,
+            google_id: None,
         })
     }
 
@@ -1093,6 +1237,8 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            renderer: None,
+            google_id: None,
         })
     }
 
@@ -1350,6 +1496,8 @@ impl Daemon {
                 "Android described a different package".into(),
             ));
         }
+        let mut details = details;
+        details.keep_running = keep_running::read(active.spec.host_uid).keeps(package);
         let mut response = self.success(format!("read {package}"));
         response.application = Some(details);
         Ok(response)
@@ -1365,6 +1513,23 @@ impl Daemon {
         validate_package(package)?;
         validate_android_user(user)?;
         let active = self.require_active_cell(peer_uid, None)?;
+        if let Some(on) = match action {
+            ApplicationAction::KeepRunning => Some(true),
+            ApplicationAction::StopWhenHidden => Some(false),
+            _ => None,
+        } {
+            if user != 0 {
+                return Err(ControlError::Invalid(
+                    "only Android user 0 keeps apps running while hidden".into(),
+                ));
+            }
+            keep_running::set(active.spec.host_uid, package, on)?;
+            return Ok(self.success(if on {
+                format!("{package} keeps running while hidden")
+            } else {
+                format!("{package} stops while hidden")
+            }));
+        }
         let init = active.ready_init(&self.progress)?;
         let output = framework_request(
             init,
@@ -1423,6 +1588,8 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            renderer: None,
+            google_id: None,
         })
     }
 
@@ -1434,6 +1601,23 @@ impl Daemon {
         } else {
             "Android night mode is off"
         }))
+    }
+
+    fn set_accent_color(&self, peer_uid: u32, srgb: u32) -> Result<ControlResponse, ControlError> {
+        if srgb > 0x00FF_FFFF {
+            return Err(ControlError::Invalid(
+                "accent color must be a 24-bit sRGB value".into(),
+            ));
+        }
+        let active = self.require_active_cell(peer_uid, None)?;
+        let init = active.ready_init(&self.progress)?;
+        let reply = framework_control::framework_request(
+            init,
+            framework_wire::ACCENT_COLOR,
+            &self.progress,
+            &serde_json::json!({ "user": 0, "srgb": srgb }),
+        )?;
+        Ok(self.success(format!("Android accent color updated ({reply})")))
     }
 
     fn games_driver(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -1453,6 +1637,37 @@ impl Daemon {
         games_driver::set(active.ready_init(&self.progress)?, driver)?;
         let mut response = self.success(format!("games start on {driver:?} from now on"));
         response.games_driver = Some(driver);
+        Ok(response)
+    }
+
+    fn renderer(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let active = self.require_active_cell(peer_uid, None)?;
+        let (choice, vulkan) = hwui_renderer::read(active.ready_init(&self.progress)?)?;
+        let mut response = self.success(renderer_message(choice, vulkan, "draw"));
+        response.renderer = Some(RendererState { choice, vulkan });
+        Ok(response)
+    }
+
+    fn google_id(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let active = self.require_active_cell(peer_uid, None)?;
+        let id = google_registration::id(active.ready_init(&self.progress)?)?;
+        let mut response = self.success(format!("Google registration ID: {id}"));
+        response.google_id = Some(id);
+        Ok(response)
+    }
+
+    fn set_renderer(
+        &self,
+        peer_uid: u32,
+        choice: HwuiRenderer,
+    ) -> Result<ControlResponse, ControlError> {
+        let active = self.require_active_cell(peer_uid, None)?;
+        let vulkan = hwui_renderer::set(active.ready_init(&self.progress)?, choice)?;
+        let mut response = self.success(format!(
+            "{}; running apps change when they next start",
+            renderer_message(choice, vulkan, "start")
+        ));
+        response.renderer = Some(RendererState { choice, vulkan });
         Ok(response)
     }
 
@@ -1529,7 +1744,7 @@ impl Daemon {
 
     fn shutdown(&mut self) -> Result<(), ControlError> {
         if let Some(mut active) = self.active.take() {
-            active.cell.stop().map_err(development_error)?;
+            active.stop()?;
         }
         Ok(())
     }
@@ -2105,6 +2320,9 @@ fn wait_for_android_init(
                     "Android stopped before it was ready.\n{LOG_HINT}"
                 )));
             }
+            if let Some(reason) = app_list::lost(&spec.data_dir) {
+                return Err(ControlError::Invalid(reason));
+            }
             let (pid, phase) = android_boot_snapshot(spec)?;
             let given_up = phase.as_deref() == Some(USER_LOCKED)
                 && locked_since.get_or_insert_with(Instant::now).elapsed() >= USER_UNLOCK_TIMEOUT;
@@ -2234,8 +2452,9 @@ fn android_boot_phase(properties: &[u8], launcher: bool, task_control: bool) -> 
         Some("Android boot completed; waiting for Droidloom native framework endpoint".into())
     } else if !task_control {
         Some("Android boot completed; waiting for Droidloom task control".into())
-    } else if property("sys.droidloom.credential") != Some("verified") {
-        // Until then Android finds only the few apps that run before the unlock.
+    } else if !matches!(property("sys.droidloom.credential"), Some("verified" | "none")) {
+        // Until then Android finds only the few apps that run before the unlock. "none":
+        // the host user has no password, so Android has no lock and unlocked by itself.
         Some(USER_LOCKED.into())
     } else {
         None
@@ -2355,6 +2574,15 @@ fn own_threads() -> u32 {
                 .find_map(|line| line.strip_prefix("Threads:")?.trim().parse().ok())
         })
         .unwrap_or(0)
+}
+
+/// "apps draw with Vulkan (automatic)".
+fn renderer_message(choice: HwuiRenderer, vulkan: bool, verb: &str) -> String {
+    format!(
+        "apps {verb} with {} ({})",
+        if vulkan { "Vulkan" } else { "OpenGL" },
+        hwui_renderer::name(choice)
+    )
 }
 
 fn android_init_pid(spec: &CellSpec) -> Result<Option<u32>, ControlError> {
@@ -2492,6 +2720,8 @@ mod tests {
                         application: None,
                         display: None,
                         games_driver: None,
+                        renderer: None,
+                        google_id: None,
                     },
                 )
                 .unwrap();
@@ -2616,6 +2846,8 @@ mod tests {
         for action in [
             ApplicationAction::AllowBackground,
             ApplicationAction::RestrictBackground,
+            ApplicationAction::KeepRunning,
+            ApplicationAction::StopWhenHidden,
         ] {
             assert_eq!(
                 parse(&format!(

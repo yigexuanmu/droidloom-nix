@@ -1115,11 +1115,7 @@ fn mount_synthetic_system_root(lower: &Path, target: &Path) -> Result<(), Develo
         }
     }
 
-    // Aston's host boot root is named /newroot, and procfs retains that name
-    // when rendering a self-bound executable. Resolve it wholly inside the
-    // cell instead of teaching Android about a host-specific runtime path.
-    symlink("/", target.join("newroot"))
-        .map_err(|source| io_error("create cell boot-root alias", source))
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1914,7 +1910,10 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     let control = dev.join("binderfs/binder-control");
     for name in BINDER_DEVICES {
         let binder = dev.join("binderfs").join(name);
-        match fs::symlink_metadata(&binder) {
+        // Some Binder modules, as minder on openSUSE, name their devices
+        // otherwise and link Binder's names to them inside binderfs: a link
+        // to a Binder character device serves as one.
+        match fs::metadata(&binder) {
             Ok(metadata) if metadata.file_type().is_char_device() => {}
             Ok(_) => {
                 return Err(DevelopmentError::InvalidInput(format!(
@@ -2029,6 +2028,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         "media",
         "links",
         "push",
+        "widgets",
         "audio",
         "gpu",
         "haptics",
@@ -2421,6 +2421,17 @@ fn bind_product_properties(
     let properties = crate::identity::product_properties(&properties, identity);
     let properties = crate::app_properties::product_properties(&properties, identity);
     let properties = spec.graphics_backend.product_properties(&properties);
+    // An image carries one default Vulkan driver per architecture: the x86_64
+    // image's is RADV, so a cell on an Intel GPU loads ANV instead.
+    let properties = match (
+        spec.graphics_backend,
+        crate::host_gpu::native_vulkan_driver(Path::new("/sys/class/drm"), &spec.render_node),
+    ) {
+        (crate::GraphicsBackend::Drm, Some(driver)) => {
+            crate::override_properties(&properties, &[("ro.hardware.vulkan", driver)])
+        }
+        _ => properties,
+    };
     let source = spec.runtime_dir.join("android-product.prop");
     fs::write(&source, properties)
         .map_err(|source| io_error("write Android product properties", source))?;

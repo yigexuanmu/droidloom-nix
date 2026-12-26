@@ -21,8 +21,8 @@ seconds on mobile**.
   All three are ARM64 builds, translated by Teto.</em>
 </p>
 
-Available as an **early preview** for Arch Linux, Ubuntu, Debian, Fedora and NixOS
-on x86_64, and Arch Linux ARM on aarch64. **[Install it](#install-the-preview)** ·
+Available as an **early preview** for Arch Linux, Ubuntu, Debian, Fedora, openSUSE
+and NixOS on x86_64, and Arch Linux ARM on aarch64. **[Install it](#install-the-preview)** ·
 **[Latest release](https://github.com/denialwm/droidloom/releases/latest)**
 
 ## Yes, NVIDIA too.
@@ -87,7 +87,11 @@ is on.
   logind, locking Keystore keys that require an unlocked device.
 - **Your cameras and haptics.** On phones running Phonewave, Android apps take
   photos and previews with the phone's cameras through its camera service,
-  `braun`, and vibrate through its haptics service, `hapticd`.
+  `braun`, and vibrate through its haptics service, `hapticd`. Elsewhere,
+  Android apps can use your webcams through the desktop's Camera portal and
+  PipeWire, on any compositor, once you turn on **Webcams** in Droidloom's
+  window (off by default); a webcam plugged in while Droidloom runs shows up
+  in Android, and one unplugged goes away.
 - **Your tools.** `droidloomctl logs` and `droidloomctl crashes` work without
   sudo, even during boot. Back up all Android storage to one file with
   `droidloomctl backup`.
@@ -162,7 +166,7 @@ Their contracts are in [docs/contracts](docs/contracts).
 Follow the **[step-by-step installation guide](docs/INSTALL.md)**, including
 first-time setup and **[installing APKs](docs/INSTALL.md#5-install-an-apk)**.
 
-On Arch Linux, Ubuntu, Debian, Fedora or Arch Linux ARM ([NixOS has a
+On Arch Linux, Ubuntu, Debian, Fedora, openSUSE or Arch Linux ARM ([NixOS has a
 flake](docs/INSTALL.md#nixos)):
 
 ```console
@@ -176,10 +180,9 @@ droidloomctl start
    and installs Droidloom with Google apps: Play Store, Play services and Google
    Services Framework. Leave out `--gapps` for Droidloom alone. It asks for
    administrator access and keeps your package manager's confirmation; on Arch
-   that is a full system upgrade. The repositories for Ubuntu, Debian and Fedora
-   are signed; Arch's packages are currently unsigned over HTTPS, a policy scoped
-   to the Droidloom repository. Updates, Google apps included, arrive with your
-   normal system updates.
+   that is a full system upgrade. The repositories for Arch, Ubuntu, Debian,
+   Fedora and openSUSE are signed with the same key. Updates, Google apps included, arrive
+   with your normal system updates.
 2. Already installed without Google apps? Install the `droidloom-gapps` package.
    They turn on by themselves if Android has never started yet; otherwise
    they need fresh Android storage
@@ -488,14 +491,18 @@ droidloomctl install ~/Downloads/app.apk
 droidloomctl launch com.android.settings
 droidloomctl window-mode windowed --width 900 --height 1200 --package org.mozilla.firefox
 droidloomctl dpi 160
+droidloomctl renderer opengl            # automatic, opengl or vulkan
 droidloomctl logs com.whatsapp -n 500
 droidloomctl crashes
+droidloomctl google-id                  # when the Play Store says "not certified"
 droidloomctl backup ~/android-backup.tar.zst
 droidloomctl stop
 ```
 
 `install` updates an app that is already installed and keeps its data.
-`backup` writes all of Android's storage to one file, and `sudo droidloomctl
+`renderer` chooses how apps draw. Automatic uses Vulkan where the GPU meets its
+requirements; OpenGL helps an app that draws wrong under Vulkan. Apps take it
+when they next start. `backup` writes all of Android's storage to one file, and `sudo droidloomctl
 restore FILE` puts it back ([details](docs/INSTALL.md#back-up-and-restore-android)). See
 [desktop integration](docs/desktop-integration.md) for windows, clipboard,
 notifications and diagnostics.
@@ -522,6 +529,8 @@ on the same x86_64 machine.
 - `android/`: Android components, patches and pinned upstream inputs.
 - `protocol/`: the private Android-to-host wire protocol.
 - `packaging/`: pacman metadata, service units and lifecycle integration.
+- [`gui/`](gui/README.md): Droidloom's own window, an optional build of its own
+  on GPUI; Droidloom's build never reads it.
 
 Run `cargo check --locked --workspace -j 1` to check host Rust code. This does not
 build Android or install anything. Generated sources, images and packages are

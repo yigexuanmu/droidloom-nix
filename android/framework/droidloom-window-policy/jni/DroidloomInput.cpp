@@ -12,6 +12,7 @@
 #include <utils/Log.h>
 #include <array>
 #include <map>
+#include <vector>
 
 namespace android {
 namespace {
@@ -51,8 +52,10 @@ struct DroidloomInputEvent {
     uint64_t downTime, eventTime, serial;
     DroidloomInputPointer pointers[32];
     float verticalScroll, horizontalScroll;
+    int32_t buttonState, actionButton, toolType;
+    float tilt, orientation, distance;
 };
-static_assert(sizeof(DroidloomInputEvent) == 584);
+static_assert(sizeof(DroidloomInputEvent) == 608);
 static_assert(offsetof(DroidloomInputEvent, downTime) == 40);
 extern "C" void* droidloom_input_create(uintptr_t,
         bool (*)(uintptr_t, const DroidloomInputEvent*, uintptr_t), bool (*)(uintptr_t, bool),
@@ -63,7 +66,11 @@ extern "C" bool droidloom_input_publish(int32_t, int32_t, int64_t, int32_t, int3
         uint64_t, uintptr_t, void (*)(uintptr_t));
 extern "C" void droidloom_input_retire(int32_t, int64_t);
 
-static void releaseToken(uintptr_t token) { delete reinterpret_cast<sp<IBinder>*>(token); }
+// A published token is the task's whole input target, shared with every event
+// injected for it: one still queued keeps the windows it was routed among.
+using TargetRef = std::shared_ptr<const inputdispatcher::ApplicationTarget>;
+static const TargetRef& target(uintptr_t token) { return *reinterpret_cast<const TargetRef*>(token); }
+static void releaseToken(uintptr_t token) { delete reinterpret_cast<TargetRef*>(token); }
 
 DroidloomInput::DroidloomInput(inputdispatcher::InputDispatcher& dispatcher,
         InputReaderInterface& reader, std::shared_ptr<EventHub> eventHub, JavaVM* vm)
@@ -85,7 +92,7 @@ status_t DroidloomInput::transact(uint32_t code, const Parcel& data, Parcel* rep
     const uid_t uid = IPCThreadState::self()->getCallingUid();
     if (uid != AID_SYSTEM) return PERMISSION_DENIED;
     int32_t abi;
-    if (data.readInt32(&abi) != OK || abi != (code == 0x00444c03 ? 2 : 1)) return BAD_VALUE;
+    if (data.readInt32(&abi) != OK || abi != 2) return BAD_VALUE;
     bool okay = false;
     if (code == 0x00444c03) {
         sp<IBinder> power;
@@ -103,10 +110,20 @@ status_t DroidloomInput::transact(uint32_t code, const Parcel& data, Parcel* rep
         if (data.readInt32(&task) != OK || data.readInt64(&incarnation) != OK || task <= 0 || incarnation <= 0) return BAD_VALUE;
         if (code == 0x00444c04) {
             sp<IBinder> token;
+            int32_t paneCount = 0;
             if (data.readInt32(&display) != OK || data.readInt32(&left) != OK || data.readInt32(&top) != OK
-                    || data.readStrongBinder(&token) != OK || token == nullptr || display < 0 || data.dataAvail() != 0) return BAD_VALUE;
+                    || data.readStrongBinder(&token) != OK || token == nullptr || display < 0
+                    || data.readInt32(&paneCount) != OK || paneCount < 0 || paneCount > 16) return BAD_VALUE;
+            std::vector<sp<IBinder>> panes(paneCount);
+            for (sp<IBinder>& pane : panes) {
+                if (data.readStrongBinder(&pane) != OK || pane == nullptr) return BAD_VALUE;
+            }
+            if (data.dataAvail() != 0) return BAD_VALUE;
             okay = droidloom_input_publish(task, display, incarnation, left, top,
-                    reinterpret_cast<uint64_t>(token.get()), reinterpret_cast<uintptr_t>(new sp<IBinder>(token)), releaseToken);
+                    reinterpret_cast<uint64_t>(token.get()), reinterpret_cast<uintptr_t>(new TargetRef(
+                            std::make_shared<const inputdispatcher::ApplicationTarget>(
+                                    inputdispatcher::ApplicationTarget{token, std::move(panes)}))),
+                    releaseToken);
         } else if (code == 0x00444c05 && data.dataAvail() == 0) {
             droidloom_input_retire(task, incarnation);
             okay = true;
@@ -152,11 +169,26 @@ bool DroidloomInput::controller(uintptr_t context, uint32_t operation, uint32_t 
             input.mDispatcher.setHostControllerTarget(
                     token == 0 ? ui::LogicalDisplayId::INVALID
                                : ui::LogicalDisplayId{static_cast<int32_t>(id)},
-                    token == 0 ? nullptr : *reinterpret_cast<const sp<IBinder>*>(token));
+                    token == 0 ? nullptr : target(token)->token);
             return true;
         default:
             return false;
     }
+}
+
+// The Droidloom Host Stylus device that EventHub registers at start. Its ID
+// stays for the reader's lifetime, so one lookup serves every pen event.
+int32_t DroidloomInput::stylusDevice() {
+    int32_t found = mStylusDevice.load(std::memory_order_relaxed);
+    if (found != -1) return found;
+    for (const InputDeviceInfo& device : mReader.getInputDevices()) {
+        if (device.getIdentifier().uniqueId != "<droidloom-host-stylus>") continue;
+        found = device.getId();
+        mStylusDevice.store(found, std::memory_order_relaxed);
+        return found;
+    }
+    // Not listed yet: the dispatcher's injected stream, as fingers use.
+    return -1;
 }
 
 bool DroidloomInput::inject(uintptr_t context, const DroidloomInputEvent* event, uintptr_t token) {
@@ -171,7 +203,6 @@ bool DroidloomInput::inject(uintptr_t context, const DroidloomInputEvent* event,
         return power->transact(IBinder::FIRST_CALL_TRANSACTION, data, nullptr, IBinder::FLAG_ONEWAY) == OK;
     }
     if (token == 0) return false;
-    const sp<IBinder> target = *reinterpret_cast<const sp<IBinder>*>(token);
     const IdGenerator ids(IdGenerator::Source::OTHER);
     KeyEvent key;
     MotionEvent motion;
@@ -212,6 +243,29 @@ bool DroidloomInput::inject(uintptr_t context, const DroidloomInputEvent* event,
                 AMOTION_EVENT_INVALID_CURSOR_POSITION, ui::Transform{}, event->downTime,
                 event->eventTime, event->count, properties.data(), coords.data());
         androidEvent = &motion;
+    } else if (event->kind == 10) {
+        // The host's pen: one pointer, hovering or touching, as Android's
+        // reader reports a stylus on a touchscreen. It carries the Droidloom
+        // Host Stylus device, so it never joins a finger gesture and apps
+        // find a stylus behind it.
+        PointerProperties properties{};
+        properties.id = event->pointers[0].id;
+        properties.toolType = event->toolType == 4 ? ToolType::ERASER : ToolType::STYLUS;
+        PointerCoords coords{};
+        coords.setAxisValue(AMOTION_EVENT_AXIS_X, event->pointers[0].x);
+        coords.setAxisValue(AMOTION_EVENT_AXIS_Y, event->pointers[0].y);
+        coords.setAxisValue(AMOTION_EVENT_AXIS_PRESSURE, event->pointers[0].pressure);
+        coords.setAxisValue(AMOTION_EVENT_AXIS_TILT, event->tilt);
+        coords.setAxisValue(AMOTION_EVENT_AXIS_ORIENTATION, event->orientation);
+        coords.setAxisValue(AMOTION_EVENT_AXIS_DISTANCE, event->distance);
+        motion.initialize(ids.nextId(), input.stylusDevice(),
+                AINPUT_SOURCE_TOUCHSCREEN | AINPUT_SOURCE_STYLUS,
+                ui::LogicalDisplayId{event->display}, {}, event->action, event->actionButton,
+                ftl::Flags<MotionFlag>(event->flags), 0, 0, event->buttonState,
+                MotionClassification::NONE, ui::Transform{}, 1.0f, 1.0f,
+                AMOTION_EVENT_INVALID_CURSOR_POSITION, AMOTION_EVENT_INVALID_CURSOR_POSITION,
+                ui::Transform{}, event->downTime, event->eventTime, 1, &properties, &coords);
+        androidEvent = &motion;
     } else if (event->kind == 7) {
         // A wheel or touchpad: Android's own mouse scroll, which views read
         // through onGenericMotionEvent. It is its own device, so it never
@@ -236,7 +290,7 @@ bool DroidloomInput::inject(uintptr_t context, const DroidloomInputEvent* event,
     // reconnect alone cannot retire Android's accepted pointer identities.
     const auto result = input.mDispatcher.injectInputEventToApplication(androidEvent, std::nullopt,
             android::os::InputEventInjectionSync::NONE, std::chrono::milliseconds(30'000),
-            POLICY_FLAG_DISABLE_KEY_REPEAT, target);
+            POLICY_FLAG_DISABLE_KEY_REPEAT, target(token));
     return result == android::os::InputEventInjectionResult::SUCCEEDED;
 }
 } // namespace android

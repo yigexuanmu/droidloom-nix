@@ -46,8 +46,10 @@ settings tile requests return a negative result, and text toasts complete their
 hidden callback and release the framework token. Screenshot requests complete
 without an image, media projection requests cancel, and shell/proto output file
 descriptors close. A cell with an Android credential is reported as locked until the
-framework verifies Droidloom's own; there is no credential-entry UI. Desktop locking
-and notification presentation belong to the host.
+framework verifies Droidloom's own; there is no credential-entry UI. Settings' own
+confirmation screens never open: the framework asks the host instead, and the screens
+that would change the lock start nothing (runtime layout contract, "Credential
+prompts"). Desktop locking and notification presentation belong to the host.
 
 The same process hosts event-driven clipboard and notification adapters. Private
 UID-authenticated descriptor handoffs connect them directly to the
@@ -96,6 +98,10 @@ The same probe sets `ro.hwui.use_vulkan=true` when HWUI's Vulkan pipeline can
 run: the first physical device (the one HWUI takes) has Vulkan 1.1 with that
 interop and two queues in its first graphics family. Apps read it when they
 start; `debug.hwui.renderer` still overrides it and a product value is kept.
+`droidloomctl renderer` (and the Droidloom app) keeps a choice in
+`persist.vendor.droidloom.hwui_renderer`, which `droidloom-framework.rc` copies
+to `debug.hwui.renderer` at every start: `skiagl`, `skiavk`, or empty for the
+probe's choice.
 
 Run the driver-independent native fixtures and Java failure-boundary checks with
 `cargo test --locked -j 1 -p droidloom-update --test vulkan_capabilities -- --ignored`.
@@ -251,7 +257,11 @@ resize/transition and removal paths. Socket reads/acknowledgements never hold
 that lock. A window Denial minimizes (xdg `suspended`) hides its task with the
 task-organizer force-hidden flag, so the app pauses and stops as when leaving
 an app on a phone and stays stopped if Android reorders tasks. Show and host
-focus clear the flag; focus brings the task forward. This control path makes no task-list query or reflective call.
+focus clear the flag; focus brings the task forward. An external activity start
+that brings an existing task to the front (such as a notification tap, widget,
+link, or another app) clears the force-hidden flag in `ActivityStarter` before
+the task is moved and resumed, and requests host activation even when that task
+was already Android's focused task. This control path makes no task-list query or reflective call.
 
 The `DisplayContent` hunk of `0005-droidloom-authoritative-tasks.patch` reports
 every shown `FLAG_KEEP_SCREEN_ON` window of the default display to the backend
@@ -304,8 +314,9 @@ For manual desktop acceptance after activating a matching build:
 Routed input is received inside `libinputflinger`. Rust owns its listening socket
 below `/dev/socket/droidloom-framework`, a system-owned private directory. The
 existing policy's systemReady hook starts it without a support process or FD relay.
-The Rust receiver validates fixed 48-byte input ABI 9 records, including the
-framework task incarnation, and tracks gestures, repeats and modifiers. A small
+The Rust receiver validates fixed 48-byte input ABI 10 records, including the
+framework task incarnation, and tracks gestures, repeats, modifiers and the
+stylus. A small
 C++ adapter constructs native Android events and calls the existing targeted
 InputDispatcher entry point without the support bridge's per-event Java objects
 or Binder parcels.
@@ -394,6 +405,19 @@ reports none, as on a desktop. It is enabled
 only by Droidloom's existing read-only task-window product marker. See
 [`navigation-insets.md`](../../docs/contracts/navigation-insets.md) for the API,
 explicit services build, packaging and validation contract.
+
+`0016-droidloom-keep-app-data.patch` keeps a damaged package list from costing
+the user every app and its data; `android/aosp-patches/0047` is its half in
+installd. See [`runtime-layout-v1.md`](../../docs/contracts/runtime-layout-v1.md).
+
+`0017-droidloom-client-windowing-mode.patch` translates Droidloom's internal
+`WINDOWING_MODE_FREEFORM` to `WINDOWING_MODE_FULLSCREEN` on client-facing
+`Configuration` copies (preserving `WINDOWING_MODE_MULTI_WINDOW` embedded panes
+and `WINDOWING_MODE_PINNED`), so apps do not report `isInMultiWindowMode()`
+true merely because `system_server` sizes tasks freely. `DroidloomTaskBackend`
+also hides the IME when a focused `FLAG_ALT_FOCUSABLE_IM` overlay window opens
+above an IME target, preventing the host on-screen keyboard from covering modal
+sheets and popups that stock Android Z-orders above its IME window.
 
 Android auto-power modes are enabled by the vendor framework overlay. The cell
 does not require a motion sensor to enter Doze: host display state drives Android

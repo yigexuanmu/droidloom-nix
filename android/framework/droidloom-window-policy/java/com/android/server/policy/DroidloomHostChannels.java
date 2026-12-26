@@ -90,10 +90,11 @@ final class DroidloomHostChannels {
                 else if (channel == 6 && uid == systemui) name = "media";
                 else if (channel == 7 && uid == systemui) name = "links";
                 else if (channel == 8 && uid == systemui) name = "push";
+                else if (channel == 9 && uid == systemui) name = "widgets";
                 else continue;
                 String path = "/dev/socket/droidloom-framework-host/" + name;
-                // The device brokers keep record boundaries; the presenter streams.
-                int type = channel == 4 || channel == 5
+                // The device brokers and widget bridge keep record boundaries; the presenter streams.
+                int type = channel == 4 || channel == 5 || channel == 9
                         ? LocalSocket.SOCKET_SEQPACKET : LocalSocket.SOCKET_STREAM;
                 try (LocalSocket host = new LocalSocket(type)) {
                     host.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));

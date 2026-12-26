@@ -69,6 +69,12 @@ stay available for users with cached pacman databases. Each package release also
 includes a matching Git source snapshot; pinned upstream sources and licenses
 are documented in that snapshot. Each release also publishes `droidloom-gapps`
 ([Google apps in releases](#google-apps-in-releases)).
+Each release also builds `droidloom-gui`, Droidloom's window, for both
+architectures with `gui/tool` (`ship gui`, before the package checks), at the
+release's version; its Cargo output stays in the build workspace's
+`gui-target`. `droidloom-runtime` depends on it, so pacman installs it with
+Droidloom; the Debian and RPM runtime leaves that dependency out until the
+GUI has packages there. See `gui/README.md`.
 
 `droidloom-base` holds the Android partitions that change only with the pinned
 base, Teto or the image policy: `system.img`, `system_ext.img` and
@@ -81,7 +87,7 @@ the same name and version with empty images. When they differ, or no record is
 published, the build packs `droidloom-base` with the release's own version. A
 build records its decision in `base.json` beside the packages.
 
-### Ubuntu, Debian, Fedora and NixOS
+### Ubuntu, Debian, Fedora, openSUSE and NixOS
 
 `droidloom-package -- ship distros` turns the finished x86_64 pacman packages into
 `.deb` and `.rpm` packages in `dist/distros/<version>`, with the APT and DNF indexes
@@ -176,8 +182,9 @@ This writes `dist/pages`. `ship publish` uploads to GitHub and is normally run
 only by Actions with its scoped token. Pages stores only metadata and the
 installer because Android packages approach its 1 GB site limit. Pacman's
 `CacheServer` fetches the archives from Releases without requesting databases
-there. Packages are currently unsigned; see [INSTALL.md](INSTALL.md) for the
-repository's explicit signing policy.
+there. The `publish` job, which alone holds the signing key, signs each
+database and puts a detached signature beside every package the databases
+list, once; see [INSTALL.md](INSTALL.md) for how hosts trust the key.
 
 A full x86_64 build also packs Teto beside the packages:
 `teto-<commit>-android<release>-<build>-x86_64.tar.zst`, the translator, its
@@ -910,9 +917,13 @@ GApps before the installation's first Android boot. Existing data is never wiped
 The runtime records Google-app selection and signers in the cell's data directory;
 updates with the same selection/signers refresh only Google parser caches.
 Changing selection or signers requires fresh data or a separately validated
-migration. To disable GApps, stop Droidloom, remove `gapps_dir` and select fresh
-data or restore a pre-GApps backup. Merely removing the package cannot undo
-Google updates and account state in `/data`; startup rejects that mixed state.
+migration. On storage where Android never started, package setup follows the
+add-on: it writes `gapps_dir` when the add-on is installed and drops it when it
+is not, so `pacman -R droidloom-gapps` followed by `droidloomctl reset-data`
+(fresh storage, the old one renamed beside it) disables GApps. Merely removing
+the package cannot undo Google updates and account state in `/data`; startup
+rejects that mixed state and names both ways out. Setup also runs before a
+start when the storage directories are missing, and makes them again.
 
 A separately validated migration must also reconcile existing applications'
 permission state. An app installed before GApps may request Google-defined

@@ -32,6 +32,10 @@ fn shared_wayland_protocols_match_denial() {
             "denial-insets-v1.xml",
         ),
         (
+            "graphics/droidloom-wayland/protocol/denial-widget-v1.xml",
+            "denial-widget-v1.xml",
+        ),
+        (
             "graphics/droidloom-wayland/protocol/denial-text-input-panel-v1.xml",
             "denial-text-input-panel-v1.xml",
         ),
@@ -68,6 +72,7 @@ fn checked_in_json_contracts_are_well_formed() {
         "android/hardware/composer/service-contract.json",
         "android/device/droidloom-arm64-product.json",
         "android/device/droidloom-x86_64-product.json",
+        "packaging/arch/droidloom-widget-provider.json",
     ] {
         let value = json(&root.join(relative));
         assert!(value.is_object(), "{relative} must contain a JSON object");
@@ -466,8 +471,15 @@ fn x86_64_product_uses_native_amd_and_intel_dmabufs_and_drivers() {
     assert!(board.contains("TARGET_ARCH := x86_64"));
     assert!(board.contains("SOONG_CONFIG_minigbm_platform := droidloom_x86"));
     assert!(board.contains("BOARD_MESA3D_GALLIUM_DRIVERS := radeonsi iris"));
-    assert!(board.contains("BOARD_MESA3D_VULKAN_DRIVERS := amd"));
+    assert!(board.contains("BOARD_MESA3D_VULKAN_DRIVERS := amd intel"));
     assert!(board.contains("BOARD_MESA3D_MESON_ARGS := -Damd-use-llvm=false"));
+    // RADV reports Vulkan 1.4 and its video extensions only without Android
+    // strict mode, which AOSP's make would otherwise force on vendor/ code.
+    assert!(board.contains("-Dandroid-strict=false"));
+    assert!(board.contains("-Dvideo-codecs=h264dec,h265dec,vp9dec,av1dec"));
+    let update = fs::read_to_string(root.join("tools/droidloom-update/src/android.rs"))
+        .expect("read Android source projection");
+    assert!(update.contains("$(filter-out -DANDROID_STRICT,$(my_cflags))"));
     for forbidden in ["gfxstream", "virgl", "llvmpipe"] {
         assert!(
             !board
@@ -484,8 +496,13 @@ fn x86_64_product_uses_native_amd_and_intel_dmabufs_and_drivers() {
     assert!(product.contains("android.hardware.graphics.allocator-service.minigbm"));
     assert!(product.contains("vulkan.radeon"));
     assert!(product.contains("ro.hardware.vulkan=radeon"));
+    // A cell on an Intel GPU selects ANV over radeon (host_gpu).
+    assert!(product.contains("vulkan.intel"));
     // The cell's `forwarding` graphics pairing selects it over radeon.
     assert!(product.contains("vulkan.droidloom"));
+    // Hardware video decoding through Vulkan Video on the native driver.
+    assert!(product.contains("android.hardware.media.c2-service.droidloom-vulkan"));
+    assert!(product.contains("droidloom_x86_64/media_codecs_c2.xml"));
 }
 
 #[test]
@@ -510,6 +527,22 @@ fn android_task_displays_are_permanently_own_content_displays() {
     let resources = fs::read_to_string(overlay_root.join("res/values/config.xml"))
         .expect("read Droidloom framework display overlay resources");
     assert!(resources.contains("<bool name=\"config_localDisplaysMirrorContent\">false</bool>"));
+}
+
+#[test]
+fn the_default_webview_is_the_one_the_image_carries() {
+    let providers = fs::read_to_string(repository_root().join(
+        "android/device/droidloom_arm64/framework-display-overlay/res/xml/config_webview_packages.xml",
+    ))
+    .expect("read Droidloom WebView providers");
+    // Android takes the first available provider as its only default and never
+    // falls back to the next, so it must be a package every image has.
+    let default = providers
+        .split("<webviewprovider ")
+        .skip(1)
+        .find(|provider| provider.contains("availableByDefault=\"true\""))
+        .expect("a WebView provider available by default");
+    assert!(default.contains("packageName=\"com.android.webview\""));
 }
 
 #[test]

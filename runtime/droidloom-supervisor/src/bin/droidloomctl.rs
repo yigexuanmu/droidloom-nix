@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use droidloom_supervisor::boot_notice::{BootNotice, notify};
 use droidloom_supervisor::control::{
     ControlError, ControlRequest, ControlResponse, DEFAULT_CELL_SPEC, DEFAULT_CONTROL_SOCKET,
-    found_stopped, install_apk_with_progress, request, request_with_progress,
+    HwuiRenderer, found_stopped, install_apk_with_progress, request, request_with_progress,
 };
 use droidloom_window_policy::{
     LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore, WindowPreference,
@@ -69,6 +69,10 @@ enum Command {
         #[arg(long, default_value = DEFAULT_CELL_SPEC)]
         spec: PathBuf,
     },
+    /// Start Android over on new, empty storage. The current storage is
+    /// renamed beside it, not deleted. Google apps come with the new storage
+    /// when droidloom-gapps is installed. Asks for administrator rights.
+    ResetData,
     /// Update a source installation.
     Update {
         /// Discard updater-owned build outputs before rebuilding.
@@ -176,6 +180,15 @@ enum Command {
         /// auto (NVIDIA when present), amd, intel, nvidia, qualcomm, mali or a PCI address.
         choice: Option<droidloom_supervisor::host_gpu::GpuChoice>,
     },
+    /// Show or choose how Android apps draw. Automatic picks Vulkan where
+    /// the GPU meets its requirements; apps take a choice when they next start.
+    Renderer {
+        /// automatic, opengl or vulkan.
+        choice: Option<Renderer>,
+    },
+    /// Print the ID to register this Android with Google by, when the Play
+    /// Store says the device is not certified, and how to do it.
+    GoogleId,
     /// Persist how size-less initial Wayland configures are resolved.
     WindowMode {
         /// Mobile work-area or fixed windowed policy.
@@ -193,12 +206,33 @@ enum Command {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Renderer {
+    /// Vulkan where the GPU meets its requirements, else OpenGL.
+    Automatic,
+    /// OpenGL.
+    Opengl,
+    /// Vulkan.
+    Vulkan,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum WindowMode {
     /// Fill the standard XDG bounds or logical output extent.
     FitOutput,
     /// Use an explicit logical size, constrained by XDG bounds.
     Windowed,
 }
+
+/// The steps that worked for people whose Play Store refused the device.
+const GOOGLE_REGISTRATION: &str = "
+If the Play Store says the device is not certified:
+1. Register the ID at https://www.google.com/android/uncertified
+   Google can take from a few minutes to a few hours to accept it.
+2. In Android's Settings, under Apps, clear the storage of Google Play Store and
+   Google Play services.
+3. Run droidloomctl restart and open the Play Store.
+4. If it still refuses, run this command again. If the ID changed, register the
+   new one.";
 
 fn main() {
     if let Err(error) = run() {
@@ -211,6 +245,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if let Command::Gpu { choice } = &cli.command {
         return gpu(choice.as_ref());
+    }
+    if matches!(cli.command, Command::ResetData) {
+        return reset_data(cli.json);
     }
     if !cli.cell && cli.socket == PathBuf::from(DEFAULT_CONTROL_SOCKET) {
         let operation = match &cli.command {
@@ -287,7 +324,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::Backup { .. } | Command::Restore { .. } => {
                 unreachable!("handled with the archive's file descriptor")
             }
-            Command::Gpu { .. } => unreachable!("handled by package setup"),
+            Command::Gpu { .. } | Command::ResetData => unreachable!("handled by package setup"),
             Command::Update { clean, build_only } => {
                 if PathBuf::from("/usr/share/droidloom/package.json").is_file() {
                     return Err("Droidloom came as a package; your package manager updates it.".into());
@@ -350,6 +387,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             Command::Applications { user } => ControlRequest::ListApplications { user },
             Command::Dpi { dpi, spec } => ControlRequest::SetDpi { spec, dpi },
+            Command::GoogleId => ControlRequest::GoogleId,
+            Command::Renderer { choice: None } => ControlRequest::Renderer,
+            Command::Renderer {
+                choice: Some(choice),
+            } => ControlRequest::SetRenderer {
+                renderer: match choice {
+                    Renderer::Automatic => HwuiRenderer::Automatic,
+                    Renderer::Opengl => HwuiRenderer::Opengl,
+                    Renderer::Vulkan => HwuiRenderer::Vulkan,
+                },
+            },
             Command::WindowMode {
                 mode,
                 width,
@@ -443,6 +491,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else {
             println!("{}", response.message);
+        }
+        if response.google_id.is_some() {
+            println!("{GOOGLE_REGISTRATION}");
         }
         if let Some(launch) = &response.launch
             && !launch.is_empty()
@@ -563,6 +614,30 @@ fn gpu(choice: Option<&droidloom_supervisor::host_gpu::GpuChoice>) -> Result<(),
     }
     if !command.status()?.success() {
         return Err("the GPU choice was not changed".into());
+    }
+    Ok(())
+}
+
+/// The package helper stops Droidloom and resets the storage as root; a
+/// Droidloom that was running starts again on the new storage.
+fn reset_data(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !PathBuf::from("/usr/share/droidloom/package.json").is_file() {
+        return Err("reset-data needs the installed package".into());
+    }
+    let running = droidloom_cpu_placement::command("systemctl")
+        .args(["--user", "is-active", "--quiet", "droidloom.service"])
+        .status()?
+        .success();
+    let status = droidloom_cpu_placement::command("/usr/lib/droidloom/droidloom-package-helper")
+        .arg("reset-data")
+        .status()?;
+    if !status.success() {
+        return Err("Android's storage was not reset".into());
+    }
+    if running {
+        println!("{}", session_lifecycle("start", json, None, false)?);
+    } else {
+        println!("Start Android on it with: droidloomctl start");
     }
     Ok(())
 }

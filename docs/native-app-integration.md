@@ -118,7 +118,7 @@ existing targeted InputDispatcher path. WMS publishes bounds and application
 tokens on changes, outside its global lock. This removes per-event task-bounds
 Binder queries, Java event conversion and the bridge-to-InputFlinger event-parcel
 transaction. Task/token replacement and disconnects cancel active input before
-releasing the old Binder token. Input ABI 9 and native input ABI 2 are checked
+releasing the old Binder token. Input ABI 10 and native input ABI 2 are checked
 across the compiled peers. The framework policy starts the listener and handles
 infrequent power effects on its existing handler.
 
@@ -608,11 +608,14 @@ forwarded beside the player.
 Camera, location and screen capture should use backends in their owning Android
 services with narrowly granted host resources. Use portal/device capability
 discovery and host revocation, preserving Android API behavior and app policy.
-For example, investigate a CameraService/provider backend consuming a permitted
-PipeWire camera stream; screen capture needs the MediaProjection consent and
-session lifecycle as well as host capture permission. A PipeWire connection
-alone supplies neither contract. See the
-[Camera portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Camera.html).
+Cameras do: on hosts without braun, the device broker serves the webcams the
+[Camera portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Camera.html)
+grants from PipeWire to Android's camera provider, in braun's session protocol
+([runtime layout](contracts/runtime-layout-v1.md)), once the user turns on
+Webcams in Droidloom's window; turning it off ends the open ones. Android's own
+camera permission still decides per app. Screen capture still needs
+the MediaProjection consent and session lifecycle as well as host capture
+permission; a PipeWire connection alone supplies neither.
 
 Native permission UI can render an Android permission transaction through the
 existing PermissionController, while the Android permission engine continues to

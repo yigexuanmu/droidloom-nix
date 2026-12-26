@@ -173,6 +173,8 @@ links.
   are found at each start; a folder is shared while it is a real directory
   owned by the user and the user's primary group, and gets the setgid bit
   before the cell starts. Android keeps its own folder for the others.
+  Updates and setup keep a user's `share_user_folders`, as they keep
+  `shared_storage_directories`: `false` in `/etc/droidloom/cell.json` lasts.
   Host writes to shared folders bypass MediaProvider's FUSE layer, so while
   the cell runs `droidloomd` watches them with inotify and sends each changed
   path, batched after 250 ms of quiet, to the framework's control socket;
@@ -222,16 +224,35 @@ the authentication service (root, 0) and the GNSS HAL (gps, 1021) on each.
 Records carry `DLDEV001`, a kind and bounded fields. Haptics clients send
 patterns of at most 64 steps and 30 seconds, which the broker plays through
 hapticd on the system bus; a client that disconnects stops its pattern. Camera
-clients list braun's cameras or ask for a braun session, which the broker
-passes on as braun's own session descriptor; the HAL then speaks braun's
-protocol directly. Fingerprint clients ask for the reader and the user's
+clients list the host's cameras, watch the list (the broker sends it at once
+and again on every change until the client closes), or ask for a braun
+session. When braun's package is installed (its D-Bus activation file
+`org.braun.service` exists), the cameras are braun's and a session is braun's
+own descriptor, passed on as it is; the HAL then speaks braun's protocol
+directly. Otherwise the cameras are the webcams the xdg-desktop-portal Camera
+portal grants, and only while the user allows them: `{"webcams": true}` in
+`$XDG_CONFIG_HOME/droidloom/camera-v1.json`, the Webcams switch in Droidloom's
+window, read every few seconds. Without it the broker lists none and opens no
+portal or PipeWire connection; turned off, it ends the open sessions with
+braun's `Failed(0, ..)` and a watcher hears an empty list. Allowed, the
+broker asks `AccessCamera`, opens the portal's PipeWire remote with
+`OpenPipeWireRemote` and keeps it, and a session is one end of a socket pair
+whose other end the broker serves in braun's protocol. Each
+webcam is listed by its PipeWire `node.name`, as external unless libcamera
+says front or back, at the mode it streams in: the largest frame up to
+1920x1080 that runs at 24 Hz or more, then the fastest up to 30 Hz, then the
+format cheapest to turn into BGRA (BGRx, RGBx, NV12, I420, YUY2, UYVY, then
+MJPEG). Its frames are read in place from PipeWire's buffers and written once,
+as BGRA, into braun's preview slots; a photo is the next frame as JPEG. A
+webcam unplugged ends its open session with braun's `Failed(0, ..)`.
+Fingerprint clients ask for the reader and the user's
 enrolled fingers, and start or cancel a verification. Where the compositor
 offers `denial_fingerprint_verifier_v1` (Denial), the broker asks it: Denial
 runs the reader, lights the panel and marks the sensor, and a pending
 verification waits while the session is locked. Elsewhere the broker claims
 fprintd's reader for each verification only, listens again after a no-match,
-and stops and releases the reader however it ends. Without hapticd, braun or
-fprintd the broker reports no vibrator, no cameras and no reader.
+and stops and releases the reader however it ends. Without hapticd, a camera
+or fprintd the broker reports no vibrator, no cameras and no reader.
 
 GNSS clients start and stop location. While started, the broker holds
 dmail's `org.dmail.Location1.Start` on a private system-bus connection, so
@@ -289,8 +310,9 @@ stays inside it.
 
 ## Credential prompts
 
-An Android app that asks to confirm the device credential gets the host
-user's screen lock. SystemUI hands the prompt to `system_server`'s
+Android never shows its own credential screen. An Android app that asks to
+confirm the device credential gets the host user's screen lock. SystemUI
+hands the prompt to `system_server`'s
 `droidloom.credential` service, which accepts SystemUI alone and announces it
 on `/dev/socket/droidloom-framework/credential-events` (system, 0600; root
 peers only): each open prompt when the supervisor connects, then each new one
@@ -302,12 +324,47 @@ fingerprint to the sheet, the broker says so and the supervisor sends
 framework operation 12; `system_server` presses Android's own button to the
 device credential, and BiometricService stops the fingerprint.
 
+Settings confirms through its own screens (`ConfirmLockPassword`,
+`ConfirmLockPattern` and their internal activities), started by
+`ChooseLockSettingsHelper`, which about thirty of its pages use, and by
+`ConfirmDeviceCredentialActivity` where it does not use BiometricPrompt.
+`ActivityStarter` hands those starts for user 0 to `DroidloomCredential`
+while Droidloom manages the credential (`sys.droidloom.credential` is
+`verified`): nothing starts, the same `ask` record goes to the supervisor
+with an ID from 2^62 up, and once the host confirmed, `system_server`
+verifies Droidloom's credential as the screen would have verified the typed
+one and sends the screen's result to the caller. A check returns
+`RESULT_OK`; a caller that asked for a Gatekeeper password handle
+(`request_gk_pw_handle` with `return_credentials`: fingerprint and face
+enrollment and settings) gets `gk_pw_handle`, and a forced verification with
+`return_credentials` gets `hw_auth_token`. A caller that wants the credential
+itself (`return_credentials` on a check, which only the screens that change
+the lock ask for) gets `RESULT_CANCELED`: the credential never leaves
+`system_server`. Remote lockscreen validation and the FRP and repair-mode
+users keep Settings' screens. The screens that change the lock
+(`ChooseLockGeneric` directly or as a SubSettings fragment,
+`ChooseLockPassword`, `ChooseLockPattern`, and `SetNewPasswordActivity`, which
+apps reach with `ACTION_SET_NEW_PASSWORD`) start nothing while the state is
+`verified` or `none`; the caller gets `RESULT_CANCELED`, and a notification on
+the `SECURITY` channel says that the Linux session's lock protects Android,
+or that Android has no lock because the Linux account has no password.
+Settings is left alone while the cell has a credential Droidloom did not set.
+
 For each prompt the supervisor connects, as root, to the broker's fourth
 socket, `%t/droidloom/credential.sock` in the same unit, after checking that
 the socket and its peer are the cell owner's. The broker shows the
 compositor's sheet (`denial_user_verifier_v1`) and passes what the user types
-back; other compositors lack the global and the prompt ends as cancelled. The
-supervisor checks the PIN with the gatekeeper provider that holds the lock
+back. Other compositors lack the global: the broker answers
+`CredentialNoSheet`, and the supervisor calls polkit's `CheckAuthorization`
+for `org.droidloom.confirm-credential` (`auth_self` for active sessions,
+`no` otherwise; `/usr/share/polkit-1/actions`) with user interaction, on
+behalf of the broker's process (`unix-process` with its PID, start time and
+UID). polkit takes the user's display session for that process, the
+desktop's polkit agent asks for the user's own password, and polkit answers
+root. The supervisor sets `polkit.message` to the app's name with markup
+characters removed, and cancels the check when Android ends the prompt.
+Subjects are processes, never sessions: polkit 127's rules engine aborts on a
+`unix-session` subject. The supervisor checks the PIN with the gatekeeper provider that holds the lock
 PIN (`/run/gatekeeper/worker.sock`, else `software.sock`), using the handle
 in the user's Denial PIN record, and the password with PAM's `login` stack.
 It answers with framework operation 11; `system_server` then attests a
@@ -324,10 +381,31 @@ unlock or a fingerprint match stays with root:
 - At each start the supervisor writes a fresh 32-byte key agreement key at
   `/dev/droidloom-agreement-key` (nobody, 0400). KeyMint and the
   authentication service derive their shared HMAC key from it.
+- `packages.xml` in `/data/system` has two more copies than AOSP keeps:
+  `.previous`, the list before the last write, and `.good`, the last one a boot
+  read to its end. A copy that cannot be read is skipped and renamed to
+  `.damaged` at the next write, never deleted. When none can be read,
+  system_server ends the boot before its first scan and leaves
+  `/data/system/droidloom-app-list-lost`. The supervisor then stops the cell and
+  refuses to start it on the same storage until `droidloomd` restarts.
+- Apps and private app data the list does not name go to
+  `/data/droidloom-set-aside` (`app`, `user/ID`, `user_de/ID`), never deleted.
+- Before a stop the supervisor asks system_server to write its package lists
+  (`WRITE_PENDING`, framework op 14) for up to 3 seconds, and it writes the
+  storage to the disk (`syncfs`) before the stop is over.
 - Android's hidden credential is `credential` in the cell's data directory
   (root, 0600), outside Android's storage. The supervisor moves one an earlier
   release left at `data/system/droidloom/credential` there, without following
-  links, and gives it only to system_server (`CREDENTIAL`, framework op 10).
+  links, and gives it only to system_server (`CREDENTIAL`, framework op 10),
+  with `"lock"`: whether the host user has a password. The supervisor reads
+  the user's shadow entry through NSS (`getspnam_r`), so systemd-homed users
+  count where `nsswitch.conf` lists `systemd` for `shadow`; an empty, `!` or
+  `*` field means no password, and an account without a shadow entry keeps
+  the lock. Without a password `system_server` sets no credential, removes one
+  Droidloom set at an earlier start (it verifies Droidloom's credential
+  first, so one it did not set stays and the cell stays `locked`), and sets
+  `sys.droidloom.credential` to `none` once user 0 is unlocked. A password
+  set later brings the credential back at the next start.
 - servicemanager runs as root. In the cell it lets only root register the
   fingerprint, gatekeeper and `ISharedSecret/droidloom` names, only KeyMint's
   user (or root) register KeyMint's, and no process take over a name a live
@@ -487,9 +565,19 @@ Settings asks for it every few seconds.
 `display` answers the built-in display's density (`dpi`) and the one it started
 with (`initial_dpi`) from the framework RPC endpoint; `set_dpi` changes it.
 `application_details` and `application_action` go to the framework RPC
-endpoint: a package's version, install dates and storage, and stop, uninstall
+endpoint: a package's version, install dates and storage, the store that
+installed it (`installer`, the installing package Android records, null for
+the system image, adb and the package installer), and stop, uninstall
 (not for system packages), clear cache, clear data, or opening Android's App
 info for it in a window.
+Two actions stay on the host: `keep_running` and `stop_when_hidden` add a
+package to, or take it off, `/var/lib/droidloom/users/UID/keep-running-v1.json`
+(root's, readable by everyone; `{"packages": [...]}`), and
+`application_details` answers it as `keep_running`. The presenter follows the
+file: a window the compositor suspends (xdg `suspended`) stops its task,
+except a listed app's away from Denial, as on Hyprland's hidden workspaces.
+On Denial a window is suspended only when minimized or under the lock
+screen, and the task stops all the same.
 
 Boot waiting is bounded at 120 seconds, with short timeouts on readiness probes.
 Native framework replies have a 120-second deadline. Package-manager commands

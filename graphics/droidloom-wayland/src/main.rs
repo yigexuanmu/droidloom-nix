@@ -18,6 +18,7 @@ mod imports;
 mod input;
 mod input_time;
 mod insets;
+mod keep_running;
 mod keyboard_layout;
 mod keys;
 mod layers;
@@ -30,9 +31,11 @@ mod presentation_audit;
 mod readiness;
 mod resize;
 mod scroll;
+mod tablet;
 mod text_input;
 mod title_bar;
 mod titles;
+mod widgets;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
@@ -324,7 +327,10 @@ struct TaskWindow {
     /// does: its layers go over a clear root instead of the backing.
     see_through: bool,
     focused: bool,
-    /// Denial minimized the window (xdg `suspended`): Android stops the task.
+    /// The compositor hides the window (xdg `suspended`).
+    hidden: bool,
+    /// Android stops the task: its window is hidden, and on Denial or for an
+    /// app that does not keep running while hidden (`keep_running`).
     suspended: bool,
     /// A minimized window may keep the buffers it shows until it is restored.
     /// Android stops a task only once its own buffers are off the window, or
@@ -433,16 +439,33 @@ impl Contact {
     }
 }
 
+/// Input held back while Android takes the host clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuedInput {
+    Event(InputEvent),
+    Stylus(droidloom_input_protocol::StylusFrame),
+}
+
+impl QueuedInput {
+    /// Touches, mouse contacts and pen frames: what a cancelled stream ends.
+    fn is_contact(&self) -> bool {
+        matches!(
+            self,
+            Self::Event(InputEvent::Touch { .. }) | Self::Stylus(_)
+        )
+    }
+}
+
 // A cancelled/replaced shared stream also invalidates contacts waiting behind
 // clipboard synchronization. Preserve keyboard events, which are independent.
 fn clear_contact_state(
     pointer: &mut Option<Contact>,
     touches: &mut BTreeMap<i32, Contact>,
-    deferred: &mut VecDeque<(TaskObjectId, InputEvent, u64)>,
+    deferred: &mut VecDeque<(TaskObjectId, QueuedInput, u64)>,
 ) {
     *pointer = None;
     touches.clear();
-    deferred.retain(|(_, event, _)| !matches!(event, InputEvent::Touch { .. }));
+    deferred.retain(|(_, event, _)| !event.is_contact());
 }
 
 struct App {
@@ -450,9 +473,10 @@ struct App {
     layer_globals: layers::Globals,
     colour: colour::Colour,
     clipboard: clipboard::Clipboard,
-    clipboard_inputs: VecDeque<(TaskObjectId, InputEvent, u64)>,
+    clipboard_inputs: VecDeque<(TaskObjectId, QueuedInput, u64)>,
     text_input: text_input::TextInput,
     links: links::Links,
+    widgets: widgets::Widgets,
     /// Android's hint for each group of the host keymap, and the active group.
     keyboard_groups: Vec<keyboard_layout::Hint>,
     keyboard_group: u32,
@@ -496,6 +520,7 @@ struct App {
     window_policy: WindowPolicyStore,
     /// The density each task gets on the output it is on.
     densities: density::Densities,
+    keep_running: keep_running::Kept,
     controllers: controllers::Controllers,
     titles: titles::Titles,
     /// The density last sent for Android's display.
@@ -513,6 +538,8 @@ struct App {
     motion_times: input_time::Stream,
     key_times: input_time::Stream,
     input_timestamps: input_time::Timestamps,
+    /// Pens and erasers through the tablet protocol.
+    tablets: tablet::Tablets,
     next_buffer_id: u64,
     next_input_serial: u64,
     direct_input: input::DirectInput,
@@ -1145,47 +1172,56 @@ impl App {
         // layouts even when Wayland advertises them. Linear DMA-BUFs keep the
         // shared render targets importable across that boundary, including
         // laptops with multiple GPUs.
-        for fourcc in [DrmFourcc::Argb8888, DrmFourcc::Xrgb8888] {
-            if offered(fourcc).contains(&u64::from(Modifier::Linear)) {
-                return Ok((fourcc, vec![Modifier::Linear], &self.gbm));
-            }
+        let linear = || {
+            [DrmFourcc::Argb8888, DrmFourcc::Xrgb8888]
+                .into_iter()
+                .find(|fourcc| offered(*fourcc).contains(&u64::from(Modifier::Linear)))
+                .map(|fourcc| (fourcc, vec![Modifier::Linear], &self.gbm))
+        };
+        // NVIDIA is the exception: Mutter offers linear buffers on it but
+        // cannot bind one to a texture, and ends the connection
+        // (droidloom#122). Android renders through GPU forwarding on an
+        // NVIDIA GPU anyway, so its own layouts come first there, and linear
+        // only when it answers none.
+        let nvidia = gpu_layouts::is_nvidia(feedback.main_device());
+        if !nvidia && let Some(format) = linear() {
+            return Ok(format);
         }
-        // A compositor without linear buffers, as KWin on NVIDIA: its GPU's
-        // own layouts it imports and Vulkan, which Android renders with
-        // through GPU forwarding, draws into. The forwarding offers Android
-        // only layouts the compositor imports with and without alpha.
+        // A compositor without linear buffers, as KWin on NVIDIA, or one on
+        // NVIDIA: its GPU's own layouts it imports and Vulkan, which Android
+        // renders with through GPU forwarding, draws into. The forwarding
+        // offers Android only layouts the compositor imports with and without
+        // alpha.
         let gpu = self
             .gpu_targets
             .get_or_init(|| match gpu_layouts::open(feedback.main_device()) {
                 Ok(gpu) => {
                     eprintln!(
-                        "Droidloom: the compositor offers no linear buffers; window targets use \
-                         the {} layouts the Vulkan driver of {} draws into",
+                        "Droidloom: window targets use the {} layouts the Vulkan driver of {} \
+                         draws into",
                         gpu.layouts.len(),
                         gpu.node.display()
                     );
                     Some(gpu)
                 }
                 Err(error) => {
-                    eprintln!(
-                        "Droidloom: the compositor offers no linear buffers, and its GPU \
-                         answers no layouts: {error}"
-                    );
+                    eprintln!("Droidloom: the compositor's GPU answers no layouts: {error}");
                     None
                 }
             })
-            .as_ref()
-            .ok_or(PresenterError::NoRenderFormat)?;
+            .as_ref();
         let opaque = offered(DrmFourcc::Xrgb8888);
-        let modifiers = offered(DrmFourcc::Argb8888)
-            .into_iter()
-            .filter(|modifier| opaque.contains(modifier) && gpu.layouts.contains(modifier))
-            .map(Modifier::from)
-            .collect::<Vec<_>>();
-        if modifiers.is_empty() {
-            return Err(PresenterError::NoRenderFormat);
-        }
-        Ok((DrmFourcc::Argb8888, modifiers, &gpu.gbm))
+        let native = gpu.and_then(|gpu| {
+            let modifiers = offered(DrmFourcc::Argb8888)
+                .into_iter()
+                .filter(|modifier| opaque.contains(modifier) && gpu.layouts.contains(modifier))
+                .map(Modifier::from)
+                .collect::<Vec<_>>();
+            (!modifiers.is_empty()).then_some((DrmFourcc::Argb8888, modifiers, &gpu.gbm))
+        });
+        native
+            .or_else(|| linear().filter(|_| nvidia))
+            .ok_or(PresenterError::NoRenderFormat)
     }
 
     fn published_formats(&self) -> Result<Vec<FormatModifier>, PresenterError> {
@@ -1340,6 +1376,7 @@ impl App {
                 presentation_audit: droidloom_timing::traced(droidloom_timing::Diagnostic::Audit)
                     .then(presentation_audit::Audit::default),
                 focused: false,
+                hidden: false,
                 suspended: false,
                 hide_due: None,
                 targets_used: None,
@@ -2547,11 +2584,13 @@ impl App {
             &mut self.touch_contacts,
             &mut self.clipboard_inputs,
         );
+        self.tablets.cancel_strokes();
     }
 
     fn retire_contacts(&mut self, object: Option<TaskObjectId>) {
         if let Some(object) = object {
             let route = self.tasks.get(&object).and_then(|task| task.input_route);
+            let held_stylus = route.is_some_and(|route| self.direct_input.holds_stylus(route));
             if let Some(route) = route {
                 match monotonic_timestamp_nanos() {
                     Ok(timestamp) => {
@@ -2572,9 +2611,11 @@ impl App {
                     .touch_contacts
                     .values()
                     .any(|contact| contact.object == object)
-                && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
-                    *owner == object && matches!(event, InputEvent::Touch { .. })
-                })
+                && !self
+                    .clipboard_inputs
+                    .iter()
+                    .any(|(owner, event, _)| *owner == object && event.is_contact())
+                && !held_stylus
             {
                 return;
             }
@@ -2690,7 +2731,8 @@ impl App {
         ) && self.clipboard.blocked()
             && self.clipboard_inputs.len() < 512
         {
-            self.clipboard_inputs.push_back((object, event, timestamp));
+            self.clipboard_inputs
+                .push_back((object, QueuedInput::Event(event), timestamp));
             return Ok(true);
         }
         self.next_input_serial = self
@@ -2750,6 +2792,52 @@ impl App {
             .as_ref()
             .ok_or(PresenterError::Configuration("endpoint is absent"))?
             .send_input(object, self.next_input_serial, timestamp, event)?;
+        Ok(true)
+    }
+
+    /// Send one pen frame to a task, behind the clipboard as touches wait.
+    fn send_stylus(
+        &mut self,
+        object: TaskObjectId,
+        frame: droidloom_input_protocol::StylusFrame,
+        timestamp: u64,
+    ) -> Result<bool, PresenterError> {
+        if self.clipboard.blocked() && self.clipboard_inputs.len() < 512 {
+            self.clipboard_inputs
+                .push_back((object, QueuedInput::Stylus(frame), timestamp));
+            return Ok(true);
+        }
+        if !self
+            .endpoint
+            .as_ref()
+            .is_some_and(DenialEndpoint::direct_input)
+        {
+            // Every Composer negotiates direct input; a pen has no other path.
+            return Ok(false);
+        }
+        let window = self
+            .tasks
+            .get(&object)
+            .ok_or(PresenterError::UnknownTask(object))?;
+        let Some(route) = window.input_route.filter(|_| !window.closing) else {
+            return Ok(false);
+        };
+        if droidloom_timing::traced(droidloom_timing::Diagnostic::Input) {
+            eprintln!(
+                "Droidloom input trace: stage=wayland object={} stylus={frame:?} time_ns={timestamp}",
+                object.0
+            );
+        }
+        if let Err(error) = self.direct_input.send_stylus(
+            route,
+            (window.applied_scale_120, FRACTIONAL_SCALE_DENOMINATOR),
+            timestamp,
+            frame,
+        ) {
+            eprintln!("Droidloom direct input: {error}");
+            self.clear_contacts();
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -2940,6 +3028,43 @@ impl App {
         (fixed_16_16(x), fixed_16_16(y))
     }
 
+    /// Stops the task while its window is hidden, or keeps it running when
+    /// its app does so away from Denial; false when Android could not be
+    /// told.
+    fn update_suspended(&mut self, object: TaskObjectId) -> bool {
+        let denial = self.insets_manager.is_some();
+        let Some(task) = self.tasks.get_mut(&object) else {
+            return true;
+        };
+        let suspended = task.hidden && self.keep_running.stops(&task.package, denial);
+        if task.suspended == suspended {
+            return true;
+        }
+        if task.hidden {
+            let what = if suspended { "stops" } else { "keeps running" };
+            eprintln!(
+                "Droidloom task {} ({}): hidden, {what}",
+                object.0, task.package
+            );
+        }
+        let before = task.visibility();
+        task.suspended = suspended;
+        // Suspended windows take no layers: SurfaceFlinger composes the
+        // next frame into our own target, which replaces Android's buffers.
+        task.hide_due = (suspended && task.layers.as_ref().is_some_and(|l| l.shows_android()))
+            .then(|| Instant::now() + HIDE_GRACE);
+        self.task_work.mark(object, readiness::CONFIG);
+        let (visibility, focused) = (task.visibility(), task.focused);
+        if visibility != before
+            && let Some(endpoint) = self.endpoint.as_ref()
+            && let Err(error) = endpoint.send_visibility(object, visibility, focused)
+        {
+            self.fail(&error);
+            return false;
+        }
+        true
+    }
+
     fn fail(&mut self, error: &dyn ToString) {
         self.fatal = Some(error.to_string());
     }
@@ -2987,6 +3112,9 @@ impl CompositorHandler for App {
         surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
+        if self.widget_surface_enter(surface, output) {
+            return;
+        }
         let Some(object) = self.task_for_surface(surface) else {
             return;
         };
@@ -3006,6 +3134,9 @@ impl CompositorHandler for App {
         surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
+        if self.widget_surface_leave(surface, output) {
+            return;
+        }
         let Some(object) = self.task_for_surface(surface) else {
             return;
         };
@@ -3138,25 +3269,22 @@ impl WindowHandler for App {
         task.phone = self.window_policy.is_mobile()
             || (self.insets_manager.is_some() && configure.is_tiled());
         task.update_fullscreen();
-        let suspended = configure.state.contains(WindowState::SUSPENDED);
-        if task.suspended != suspended {
-            let before = task.visibility();
-            task.suspended = suspended;
-            // Suspended windows take no layers: SurfaceFlinger composes the
-            // next frame into our own target, which replaces Android's buffers.
-            task.hide_due = (suspended && task.layers.as_ref().is_some_and(|l| l.shows_android()))
-                .then(|| Instant::now() + HIDE_GRACE);
-            self.task_work.mark(object, readiness::CONFIG);
-            let (visibility, focused) = (task.visibility(), task.focused);
-            if visibility != before
-                && let Some(endpoint) = self.endpoint.as_ref()
-                && let Err(error) = endpoint.send_visibility(object, visibility, focused)
-            {
-                self.fail(&error);
-                return;
-            }
+        let hidden = configure.state.contains(WindowState::SUSPENDED);
+        let newly_hidden = hidden && !task.hidden;
+        if newly_hidden {
+            self.keep_running.refresh_unwatched();
+        }
+        task.hidden = hidden;
+        if !self.update_suspended(object) {
+            return;
         }
         let task = &self.tasks[&object];
+        if newly_hidden && !task.suspended {
+            eprintln!(
+                "Droidloom task {} ({}): hidden, keeps running",
+                object.0, task.package
+            );
+        }
         let package = task.package.clone();
         let previous = task.resize.logical_size(task.logical_size);
         let mut bounds = configure.suggested_bounds;
@@ -3245,6 +3373,14 @@ impl DmabufHandler for App {
         // With explicit sync the release points carry the same news.
         if self.sync_manager.is_some() {
             return;
+        }
+        match self.widget_buffer_released(buffer) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                self.fail(&error);
+                return;
+            }
         }
         if let Err(error) = self.buffer_released(buffer) {
             self.fail(&error);
@@ -3632,7 +3768,9 @@ impl SeatHandler for App {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.tablets.add_seat(&seat, qh);
+    }
 
     fn new_capability(
         &mut self,
@@ -3735,6 +3873,7 @@ impl SeatHandler for App {
         for capability in [Capability::Keyboard, Capability::Pointer, Capability::Touch] {
             self.remove_capability(conn, qh, seat.clone(), capability);
         }
+        self.remove_tablet_seat(conn, qh, &seat);
     }
 }
 
@@ -3920,6 +4059,7 @@ impl PointerHandler for App {
         }
         // A frame's axis events are one scroll: its fields repeat one motion.
         let mut scrolled = None;
+        let mut widget_scrolled = None;
         let (mut vertical, mut horizontal) = (scroll::Axis::default(), scroll::Axis::default());
         let mut scroll_time = 0;
         for event in events {
@@ -3933,6 +4073,9 @@ impl PointerHandler for App {
             | PointerEventKind::Release { serial, .. } = event.kind
             {
                 self.clipboard.serial(serial);
+            }
+            if self.widget_pointer_event(event, &mut widget_scrolled) {
+                continue;
             }
             if self.title_bar_event(conn, qh, _pointer, event) {
                 continue;
@@ -4025,6 +4168,15 @@ impl PointerHandler for App {
         if let Some((object, position)) = scrolled {
             self.scroll(object, position, vertical, horizontal, scroll_time);
         }
+        if let Some(scroll) = widget_scrolled {
+            self.send_widget_scroll(
+                &scroll.instance_id,
+                scroll.position,
+                scroll.v_scroll,
+                scroll.h_scroll,
+                scroll.time,
+            );
+        }
     }
 }
 
@@ -4043,11 +4195,21 @@ impl TouchHandler for App {
         if self.touch.as_ref() != Some(_touch) {
             return;
         }
+        if self.widgets.has_surface(&surface) {
+            if let Some(data) = _touch.data::<smithay_client_toolkit::seat::touch::TouchData>() {
+                self.activation.input(_serial, data.seat(), &surface);
+            }
+            self.widget_touch_down(id, &surface, position, time);
+            return;
+        }
         if id < 0 || self.touch_contacts.contains_key(&id) {
             self.retire_contacts(None);
         }
         let finger = (_serial, time, id);
-        if self.title_bar_touched(conn, qh, _touch, &surface, finger, position) {
+        let touch_seat = _touch
+            .data::<smithay_client_toolkit::seat::touch::TouchData>()
+            .map(smithay_client_toolkit::seat::touch::TouchData::seat);
+        if self.title_bar_touched(conn, qh, touch_seat, &surface, finger, position) {
             return;
         }
         let Some(object) = self.task_for_surface(&surface) else {
@@ -4090,7 +4252,13 @@ impl TouchHandler for App {
         if self.touch.as_ref() != Some(_touch) {
             return;
         }
-        if self.title_bar_released(conn, qh, _touch, (_serial, time, id)) {
+        if self.widget_touch_up(id, time) {
+            return;
+        }
+        let touch_seat = _touch
+            .data::<smithay_client_toolkit::seat::touch::TouchData>()
+            .map(smithay_client_toolkit::seat::touch::TouchData::seat);
+        if self.title_bar_released(conn, qh, touch_seat, (_serial, time, id)) {
             return;
         }
         let Some(contact) = self.touch_contacts.remove(&id) else {
@@ -4116,6 +4284,9 @@ impl TouchHandler for App {
         position: (f64, f64),
     ) {
         if self.touch.as_ref() != Some(_touch) {
+            return;
+        }
+        if self.widget_touch_motion(id, position, time) {
             return;
         }
         let Some(mut contact) = self.touch_contacts.get(&id).copied() else {
@@ -4161,6 +4332,7 @@ impl TouchHandler for App {
         if self.touch.as_ref() != Some(_touch) {
             return;
         }
+        self.widget_touch_cancel_all();
         self.retire_contacts(None);
     }
 }
@@ -4323,6 +4495,11 @@ fn run() -> Result<(), PresenterError> {
             globals.bind(&qh, 1..=2, ()).ok(),
         )?,
         links: links::Links::start(socket_path.with_file_name("links.sock"))?,
+        widgets: widgets::Widgets::new(
+            socket_path.with_file_name("widgets.sock"),
+            &globals,
+            &qh,
+        )?,
         keyboard_groups: Vec::new(),
         keyboard_group: 0,
         registry_state: RegistryState::new(&globals),
@@ -4357,6 +4534,7 @@ fn run() -> Result<(), PresenterError> {
         listener,
         window_policy,
         densities: density::Densities::load(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME")),
+        keep_running: keep_running::Kept::load(identity.uid()),
         controllers: controllers::Controllers::watch(),
         titles: titles::Titles::new(env::var_os("XDG_DATA_HOME"), env::var_os("HOME")),
         display_density: None,
@@ -4372,6 +4550,7 @@ fn run() -> Result<(), PresenterError> {
         motion_times: input_time::Stream::default(),
         key_times: input_time::Stream::default(),
         input_timestamps: input_time::Timestamps::new(globals.bind(&qh, 1..=1, ()).ok()),
+        tablets: tablet::Tablets::default(),
         next_buffer_id: 0,
         next_input_serial: 0,
         direct_input: input::DirectInput::default(),
@@ -4379,6 +4558,8 @@ fn run() -> Result<(), PresenterError> {
         fatal: None,
     };
     app.text_input.bind_panel_feedback(&globals, &qh);
+    let seats: Vec<_> = app.seat_state.seats().collect();
+    app.tablets = tablet::Tablets::bind(&globals, &qh, &seats);
     app.dmabuf_state.get_default_feedback(&qh)?;
     while app.feedback.is_none() || app.host_canvas_size().is_none() {
         event_queue.blocking_dispatch(&mut app)?;
@@ -4414,10 +4595,15 @@ fn run_presenter_loop(
         app.drain_layers(&qh, &mut layer_tasks)?;
         app.pump_text_input();
         app.clipboard.pump(&qh);
+        app.service_widgets(&qh)?;
         if !app.clipboard.blocked() {
             while let Some((object, input, timestamp)) = app.clipboard_inputs.pop_front() {
                 if app.tasks.contains_key(&object) {
-                    if let Err(error) = app.send_input(object, input, timestamp) {
+                    let sent = match input {
+                        QueuedInput::Event(event) => app.send_input(object, event, timestamp),
+                        QueuedInput::Stylus(frame) => app.send_stylus(object, frame, timestamp),
+                    };
+                    if let Err(error) = sent {
                         eprintln!("Droidloom queued input: {error}");
                     }
                 }
@@ -4477,7 +4663,16 @@ fn poll_sources(
     app.report_stalled_scenes(now);
     app.hide_overdue(now)?;
     app.release_idle_targets(&event_queue.handle(), now)?;
-    let fallback_deadline = app.task_work.deadline(now, RELEASE_POLL_FALLBACK);
+    let widget_fallback = app
+        .widgets
+        .needs_release_poll_fallback()
+        .then_some(now + RELEASE_POLL_FALLBACK);
+    let fallback_deadline = app
+        .task_work
+        .deadline(now, RELEASE_POLL_FALLBACK)
+        .into_iter()
+        .chain(widget_fallback)
+        .min();
     let stall_deadline = app.stalled_scene_deadline();
     let hide_deadline = app.hide_deadline();
     let idle_targets_deadline = app.idle_targets_deadline();
@@ -4508,7 +4703,13 @@ fn poll_sources(
             revents: 0,
         });
     }
-    for fd in app.densities.fd().into_iter().chain(app.controllers.fd()) {
+    for fd in app
+        .densities
+        .fd()
+        .into_iter()
+        .chain(app.controllers.fd())
+        .chain(app.keep_running.fd())
+    {
         descriptors.push(libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -4527,6 +4728,15 @@ fn poll_sources(
         events: libc::POLLIN,
         revents: 0,
     });
+    let mut widget_fds = Vec::new();
+    app.widgets.collect_poll_fds(&mut widget_fds);
+    for (fd, events) in widget_fds {
+        descriptors.push(libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        });
+    }
     if let Some((fd, events)) = app.direct_input.fd() {
         descriptors.push(libc::pollfd {
             fd,
@@ -4618,6 +4828,18 @@ fn poll_sources(
         let objects: Vec<TaskObjectId> = app.tasks.keys().copied().collect();
         for object in objects {
             app.update_task_density(object)?;
+        }
+        app.update_all_widget_densities();
+    }
+    let keep_running = app.keep_running.fd();
+    if descriptors
+        .iter()
+        .any(|event| Some(event.fd) == keep_running && event.revents & libc::POLLIN != 0)
+        && app.keep_running.changed()
+    {
+        let objects: Vec<TaskObjectId> = app.tasks.keys().copied().collect();
+        for object in objects {
+            app.update_suspended(object);
         }
     }
     let controllers = app.controllers.fd();
@@ -5003,14 +5225,34 @@ mod tests {
             repeat: 0,
         };
         let mut deferred = VecDeque::from([
-            (first.object, first.event(TouchAction::Down), 1),
-            (second.object, second.event(TouchAction::Motion), 2),
-            (mouse.object, mouse.event(TouchAction::Up), 3),
-            (first.object, key.clone(), 4),
+            (
+                first.object,
+                QueuedInput::Event(first.event(TouchAction::Down)),
+                1,
+            ),
+            (
+                second.object,
+                QueuedInput::Event(second.event(TouchAction::Motion)),
+                2,
+            ),
+            (
+                mouse.object,
+                QueuedInput::Event(mouse.event(TouchAction::Up)),
+                3,
+            ),
+            (first.object, QueuedInput::Event(key), 4),
+            (
+                first.object,
+                QueuedInput::Stylus(droidloom_input_protocol::StylusFrame::default()),
+                5,
+            ),
         ]);
         clear_contact_state(&mut pointer, &mut touches, &mut deferred);
         assert!(pointer.is_none() && touches.is_empty());
-        assert_eq!(deferred, VecDeque::from([(first.object, key, 4)]));
+        assert_eq!(
+            deferred,
+            VecDeque::from([(first.object, QueuedInput::Event(key), 4)])
+        );
         // Late UP/MOTION callbacks cannot find an old owner after reconnect,
         // surface removal or seat/capability retirement.
         assert!(touches.remove(&0).is_none());

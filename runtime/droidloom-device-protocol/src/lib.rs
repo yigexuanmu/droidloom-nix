@@ -4,7 +4,9 @@
 //!
 //! Every record starts with [`MAGIC`] and a 32-bit kind. Haptics are fire and
 //! forget except the query; the camera list and connect each get one reply.
-//! A camera session is braun's own socket, passed beside [`Message::CameraSession`].
+//! A camera watch gets the list at once and again whenever it changes, until
+//! the connection closes. A camera session is braun's own socket, or one
+//! speaking braun's protocol, passed beside [`Message::CameraSession`].
 //! A fingerprint query gets one reply; a verification sends events until one
 //! that ends it ([`Scan::ends`]), also after a cancel.
 //! Location runs from [`Message::LocationStart`] to [`Message::LocationStop`]
@@ -16,7 +18,8 @@
 //! broker sends what the user typed as [`Message::CredentialSecret`] until the
 //! supervisor closes it, or [`Message::CredentialCancelled`] when the user
 //! closed it. [`Message::CredentialOpened`] says the user turned from the
-//! fingerprint to the sheet.
+//! fingerprint to the sheet. A compositor without the sheet gets
+//! [`Message::CredentialNoSheet`] back, and the supervisor asks polkit instead.
 //!
 //! Volume and brightness come from Droidloom's `SystemUI` through
 //! `system_server`'s host channels, on one socket each. The broker sends the
@@ -55,6 +58,7 @@ const CAMERA_CAMERAS: u32 = 17;
 const CAMERA_CONNECT: u32 = 18;
 const CAMERA_SESSION: u32 = 19;
 const CAMERA_UNAVAILABLE: u32 = 20;
+const CAMERA_WATCH: u32 = 21;
 const FINGERPRINT_QUERY: u32 = 32;
 const FINGERPRINT_READER: u32 = 33;
 const FINGERPRINT_VERIFY: u32 = 34;
@@ -66,6 +70,7 @@ const CREDENTIAL_WRONG: u32 = 50;
 const CREDENTIAL_CANCELLED: u32 = 51;
 const CREDENTIAL_CLOSE: u32 = 52;
 const CREDENTIAL_OPENED: u32 = 53;
+const CREDENTIAL_NO_SHEET: u32 = 54;
 const LOCATION_START: u32 = 64;
 const LOCATION_STOP: u32 = 65;
 const LOCATION_STATE: u32 = 66;
@@ -286,6 +291,9 @@ pub enum Message {
     CameraSession,
     /// No session, and why.
     CameraUnavailable(String),
+    /// Android asks for the host's cameras now and on every change: a
+    /// camera plugged in or unplugged.
+    CameraWatch,
     /// Android asks for the host's fingerprint reader.
     FingerprintQuery,
     /// The host's fingerprint reader.
@@ -331,6 +339,9 @@ pub enum Message {
     /// The user turned from the fingerprint to the sheet: the fingerprint
     /// stops, as for Android's own button to the screen lock.
     CredentialOpened,
+    /// The compositor has no sheet for credentials: Denial's
+    /// `denial_user_verifier_v1` is missing.
+    CredentialNoSheet,
     /// Close the sheet: `accepted` when the credential proved the user.
     CredentialClose {
         /// The user proved themself.
@@ -686,6 +697,7 @@ impl Message {
             }
             Message::CameraConnect => Writer::new(CAMERA_CONNECT),
             Message::CameraSession => Writer::new(CAMERA_SESSION),
+            Message::CameraWatch => Writer::new(CAMERA_WATCH),
             Message::CameraUnavailable(reason) => {
                 let mut writer = Writer::new(CAMERA_UNAVAILABLE);
                 writer.text(reason);
@@ -741,6 +753,7 @@ impl Message {
             }
             Message::CredentialCancelled => Writer::new(CREDENTIAL_CANCELLED),
             Message::CredentialOpened => Writer::new(CREDENTIAL_OPENED),
+            Message::CredentialNoSheet => Writer::new(CREDENTIAL_NO_SHEET),
             Message::CredentialClose { accepted } => {
                 let mut writer = Writer::new(CREDENTIAL_CLOSE);
                 writer.u8(u8::from(*accepted));
@@ -868,6 +881,7 @@ impl Message {
             }
             CAMERA_CONNECT => Message::CameraConnect,
             CAMERA_SESSION => Message::CameraSession,
+            CAMERA_WATCH => Message::CameraWatch,
             CAMERA_UNAVAILABLE => Message::CameraUnavailable(reader.text()?),
             FINGERPRINT_QUERY => Message::FingerprintQuery,
             FINGERPRINT_READER => {
@@ -902,6 +916,7 @@ impl Message {
             },
             CREDENTIAL_CANCELLED => Message::CredentialCancelled,
             CREDENTIAL_OPENED => Message::CredentialOpened,
+            CREDENTIAL_NO_SHEET => Message::CredentialNoSheet,
             CREDENTIAL_CLOSE => Message::CredentialClose {
                 accepted: reader.u8()? != 0,
             },
@@ -978,6 +993,7 @@ mod tests {
             Message::CameraConnect,
             Message::CameraSession,
             Message::CameraUnavailable("braun is not installed".into()),
+            Message::CameraWatch,
             Message::FingerprintQuery,
             Message::FingerprintReader {
                 present: true,
@@ -999,6 +1015,7 @@ mod tests {
             Message::CredentialWrong { retry_ms: 30_000 },
             Message::CredentialCancelled,
             Message::CredentialOpened,
+            Message::CredentialNoSheet,
             Message::CredentialClose { accepted: true },
             Message::LocationStart,
             Message::LocationStop,

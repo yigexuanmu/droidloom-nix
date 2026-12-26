@@ -3,11 +3,14 @@ package com.android.server.wm;
 
 import static android.view.WindowManager.TRANSIT_TO_BACK;
 import static android.view.WindowManager.TRANSIT_TO_FRONT;
+import static android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
 import static android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+import static android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
 
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.WaitResult;
+import android.app.WindowConfiguration;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -17,15 +20,24 @@ import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Process;
 import android.os.SystemProperties;
 import android.os.SystemClock;
+import android.util.AtomicFile;
 import android.util.Slog;
+import android.view.Display;
 import android.view.SurfaceControl;
 import android.view.WindowInsets;
+import com.android.internal.inputmethod.SoftInputShowHideReason;
+import com.android.server.inputmethod.InputMethodManagerInternal;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -39,6 +51,8 @@ final class DroidloomTaskBackend {
     static final boolean ENABLED = SystemProperties.getBoolean(
             "ro.vendor.droidloom.surfaceflinger_tasks", false);
     private static final String TAG = "DroidloomTasks";
+    private static final ComponentName WIDGET_SETUP_ACTIVITY = new ComponentName(
+            "com.android.systemui", "com.android.systemui.widgets.WidgetSetupActivity");
     private final ActivityTaskManagerService mService;
     private final Handler mWorker;
     // Accessed only under mService.mGlobalLock.
@@ -49,12 +63,21 @@ final class DroidloomTaskBackend {
     // A new system_server in the same boot must not reuse earlier incarnations.
     private long mNextIncarnation = SystemClock.elapsedRealtimeNanos();
     private Task mHostFocused;
+    private Task mActivationTarget;
+    private long mActivationSerial;
     // The density the host last gave a window, which the next one most
     // likely gets too; 0 is the display's own.
     private int mNewTaskDensity;
+    // The size the host last gave a window, for tasks Android has no size for;
+    // null until the first one ever. Kept across restarts.
+    private Rect mNewTaskBounds = readNewTaskBounds();
+    private final Runnable mWriteNewTaskBounds = this::writeNewTaskBounds;
     // Tasks with a shown FLAG_KEEP_SCREEN_ON window, as of the last surface placement.
     private final IdentityHashMap<Task, Boolean> mKeepScreenOn = new IdentityHashMap<>();
     private final IdentityHashMap<Task, Boolean> mPlacedKeepScreenOn = new IdentityHashMap<>();
+    // The focused FLAG_ALT_FOCUSABLE_IM overlay window we already hid the IME for,
+    // under mService.mGlobalLock.
+    private WindowState mHiddenImeForOverlay;
     // Pixels of each task the host's on-screen keyboard covers, under mService.mGlobalLock.
     private final IdentityHashMap<Task, Integer> mKeyboardInsets = new IdentityHashMap<>();
     // Pixels of each task's top and bottom edges the host's status bar and home
@@ -73,27 +96,70 @@ final class DroidloomTaskBackend {
     private final IdentityHashMap<Task, Snapshot> mInputPublished = new IdentityHashMap<>();
     private long mEpoch;
     private Task mFocused;
+    private long mPublishedActivationSerial;
     private final Runnable mReconcile = this::reconcile;
     private final Runnable mHealth = this::checkConnection;
+
+    private static final IBinder[] NO_PANES = {};
+
+    /**
+     * Input tokens of the activities Android lays out beside the task's top one
+     * (activity embedding), such as a chat list beside its chat. Input for the
+     * task reaches whichever of them it lands on.
+     */
+    private static IBinder[] otherPanes(Task task, ActivityRecord top) {
+        if (!top.isEmbedded()) return NO_PANES;
+        final ArrayList<IBinder> panes = new ArrayList<>();
+        task.forAllLeafTaskFragments(fragment -> {
+            final ActivityRecord record = fragment.getTopNonFinishingActivity();
+            if (record != null && record != top && !record.isNoDisplay()) {
+                panes.add(record.getInputApplicationHandle(false).token);
+            }
+        }, true /* traverseTopToBottom */);
+        return panes.toArray(NO_PANES);
+    }
 
     private static final class Snapshot {
         final Task token;
         final int id, user, display, parent;
-        final long incarnation;
+        final long incarnation, activationSerial;
         final String owner;
         final boolean ready, focused, hostFocused, keepScreenOn, fullscreen;
         final Rect bounds;
         final IBinder inputToken;
-        Snapshot(Task task, long incarnation, boolean hostFocused, boolean keepScreenOn,
-                Task createdOver, int lastParent) {
+        final IBinder[] otherPanes;
+        Snapshot(Task task, long incarnation, boolean hostFocused, long activationSerial,
+                boolean keepScreenOn, Task createdOver, int lastParent, String lastOwner) {
             token = task; id = task.mTaskId; user = task.mUserId;
             display = task.getDisplayId(); this.incarnation = incarnation;
-            owner = task.realActivity == null ? null : task.realActivity.getPackageName();
+            this.activationSerial = activationSerial;
             ActivityRecord top = task.getTopNonFinishingActivity();
+            boolean widgetSetupRoot = WIDGET_SETUP_ACTIVITY.equals(task.realActivity);
+            boolean widgetSetupTop = top != null && WIDGET_SETUP_ACTIVITY.equals(top.mActivityComponent);
+            if (widgetSetupRoot) {
+                // WidgetSetupActivity is a translucent host trampoline that starts
+                // the widget provider's configuration activity in this task.
+                // Never publish the task as com.android.systemui or android's
+                // internal trampoline: pick the top provider activity above root,
+                // and preserve its owner during teardown.
+                ActivityRecord providerActivity = task.getActivity(
+                        record -> !record.finishing
+                                && !WIDGET_SETUP_ACTIVITY.equals(record.mActivityComponent)
+                                && !"android".equals(record.packageName),
+                        true /* traverseTopToBottom */);
+                owner = providerActivity != null
+                        ? providerActivity.packageName
+                        : lastOwner;
+            } else {
+                owner = task.realActivity == null ? null : task.realActivity.getPackageName();
+            }
             bounds = new Rect(task.getBounds());
-            inputToken = top == null || top.isNoDisplay() || bounds.isEmpty() ? null
+            inputToken = top == null || top.isNoDisplay() || widgetSetupTop || owner == null
+                    || bounds.isEmpty() ? null
                     : top.getInputApplicationHandle(false).token;
-            ready = task.isVisibleRequested() && top != null && !top.isNoDisplay();
+            otherPanes = inputToken == null ? NO_PANES : otherPanes(task, top);
+            ready = task.isVisibleRequested() && top != null && !top.isNoDisplay()
+                    && !widgetSetupTop && owner != null;
             focused = task.isFocused();
             this.hostFocused = hostFocused;
             this.keepScreenOn = keepScreenOn;
@@ -109,7 +175,8 @@ final class DroidloomTaskBackend {
             // A finished dialog keeps its parent until its window goes, so
             // the host hands the front back to that task.
             ActivityRecord root = task.getRootActivity();
-            parent = top == null ? lastParent
+            parent = widgetSetupRoot ? 0
+                    : top == null ? lastParent
                     : top.occludesParent() || root == null || createdOver == null
                     || !createdOver.isAttached() || root.launchedFromUid != createdOver.effectiveUid
                     ? 0 : createdOver.mTaskId;
@@ -120,11 +187,12 @@ final class DroidloomTaskBackend {
         }
         boolean sameInput(Snapshot other) {
             return other != null && incarnation == other.incarnation && display == other.display
-                    && inputToken == other.inputToken && bounds.equals(other.bounds);
+                    && inputToken == other.inputToken && bounds.equals(other.bounds)
+                    && Arrays.equals(otherPanes, other.otherPanes);
         }
         boolean publishInput() {
             return inputToken != null && DroidloomInputNative.publish(
-                    id, incarnation, display, bounds, inputToken);
+                    id, incarnation, display, bounds, inputToken, otherPanes);
         }
     }
 
@@ -151,21 +219,75 @@ final class DroidloomTaskBackend {
      * as when its app is opened while it runs, and would give it the bounds
      * the app's manifest asks for. The host's window does not follow, so a
      * task the host has sized keeps those bounds.
+     *
+     * An app opened for the first time has none yet. It starts at the size the
+     * host last gave a window: many games choose what they draw at from the
+     * size they start with and keep it, so one that starts at Android's small
+     * default is stretched once its window's size arrives. The size a launch
+     * asks for and the one Android saved for the app go first.
      */
     private int hostBounds(Task task, ActivityInfo.WindowLayout layout, ActivityRecord activity,
             ActivityRecord source, ActivityOptions options, ActivityStarter.Request request,
             int phase, LaunchParamsController.LaunchParams current,
             LaunchParamsController.LaunchParams out) {
-        final Rect bounds = task == null
-                || phase != LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS
-                ? null : mHostBounds.get(task);
-        if (bounds == null) return LaunchParamsController.LaunchParamsModifier.RESULT_SKIP;
+        if (phase != LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS) {
+            return LaunchParamsController.LaunchParamsModifier.RESULT_SKIP;
+        }
+        final Rect bounds = task == null ? null : mHostBounds.get(task);
+        if (bounds == null) {
+            final boolean application = task != null ? task.isActivityTypeStandardOrUndefined()
+                    : activity != null && activity.isActivityTypeStandardOrUndefined();
+            if (mNewTaskBounds == null || !application || !current.mBounds.isEmpty()) {
+                return LaunchParamsController.LaunchParamsModifier.RESULT_SKIP;
+            }
+            out.set(current);
+            out.mBounds.set(mNewTaskBounds);
+            // Android fits a size without its display inside that display's margins.
+            if (out.mPreferredTaskDisplayArea == null) {
+                out.mPreferredTaskDisplayArea =
+                        mService.mRootWindowContainer.getDefaultTaskDisplayArea();
+            }
+            return LaunchParamsController.LaunchParamsModifier.RESULT_CONTINUE;
+        }
         out.set(current);
         out.mBounds.set(bounds);
         out.mBoundsSet = true;
         out.mWindowingMode = task.getWindowingMode();
         out.mPreferredTaskDisplayArea = task.getDisplayArea();
         return LaunchParamsController.LaunchParamsModifier.RESULT_DONE;
+    }
+
+    private static AtomicFile newTaskBoundsFile() {
+        return new AtomicFile(new File(Environment.getDataSystemDirectory(),
+                "droidloom-window-size"));
+    }
+
+    private static Rect readNewTaskBounds() {
+        try {
+            final String[] size = new String(newTaskBoundsFile().readFully(),
+                    StandardCharsets.US_ASCII).trim().split("x");
+            final Rect bounds = new Rect(0, 0, Integer.parseInt(size[0]),
+                    Integer.parseInt(size[1]));
+            return bounds.isEmpty() || bounds.right > 16384 || bounds.bottom > 16384
+                    ? null : bounds;
+        } catch (IOException | RuntimeException error) {
+            return null; // none written yet, or not one of ours
+        }
+    }
+
+    private void writeNewTaskBounds() {
+        final Rect bounds;
+        synchronized (mService.mGlobalLock) { bounds = mNewTaskBounds; }
+        final AtomicFile file = newTaskBoundsFile();
+        FileOutputStream out = null;
+        try {
+            out = file.startWrite();
+            out.write((bounds.width() + "x" + bounds.height()).getBytes(StandardCharsets.US_ASCII));
+            file.finishWrite(out);
+        } catch (IOException error) {
+            file.failWrite(out);
+            Slog.w(TAG, "Could not keep the host's window size", error);
+        }
     }
 
     // Notification hooks may run under WMS locks: only enqueue/coalesce here.
@@ -196,6 +318,64 @@ final class DroidloomTaskBackend {
             schedule();
         }
         mPlacedKeepScreenOn.clear();
+        hideImeBehindFocusedOverlay();
+    }
+
+    /**
+     * Droidloom uses Android's freeform windowing mode inside system_server so
+     * each task can match its host window's bounds and stay resumed beside
+     * others, while apps present as ordinary windows on the host rather than
+     * Android split-screen panes. Reporting FREEFORM to apps makes
+     * Activity.isInMultiWindowMode() true everywhere, causing apps like
+     * Telegram to skip hiding the keyboard for in-app panels and disable
+     * normal layouts. Translate FREEFORM to FULLSCREEN on client-facing copies
+     * while preserving MULTI_WINDOW (embedded panes) and PINNED (PiP).
+     */
+    static Configuration clientConfiguration(Configuration config) {
+        if (!ENABLED || config == null
+                || config.windowConfiguration.getWindowingMode()
+                        != WindowConfiguration.WINDOWING_MODE_FREEFORM) {
+            return config;
+        }
+        final Configuration copy = new Configuration(config);
+        copy.windowConfiguration.setWindowingMode(WindowConfiguration.WINDOWING_MODE_FULLSCREEN);
+        return copy;
+    }
+
+    /**
+     * On stock Android, a focusable window with FLAG_ALT_FOCUSABLE_IM (such as
+     * Telegram's attachment sheet or a modal popup menu) renders above the IME
+     * window while leaving the underlying window's IME open behind it. In
+     * Droidloom the whole task composites under the host's on-screen keyboard,
+     * so leaving that IME open covers the overlay and steals touches from it.
+     * Hide the IME through IMMS so the app, IMMS, headless IME, and host
+     * keyboard stay synchronized.
+     */
+    private void hideImeBehindFocusedOverlay() {
+        final DisplayContent display = mService.mRootWindowContainer.getDefaultDisplay();
+        if (display == null) {
+            mHiddenImeForOverlay = null;
+            return;
+        }
+        final WindowState focus = display.mCurrentFocus;
+        final InputTarget imeTarget = display.getImeInputTarget();
+        final WindowState imeWindow = imeTarget == null ? null : imeTarget.getWindowState();
+        final boolean overlayOverIme = focus != null
+                && focus.getTask() != null
+                && (focus.mAttrs.flags & FLAG_ALT_FOCUSABLE_IM) != 0
+                && (focus.mAttrs.flags & FLAG_NOT_FOCUSABLE) == 0
+                && imeWindow != null
+                && imeWindow.isRequestedVisible(WindowInsets.Type.ime());
+        if (!overlayOverIme) {
+            mHiddenImeForOverlay = null;
+            return;
+        }
+        if (focus == mHiddenImeForOverlay) {
+            return;
+        }
+        mHiddenImeForOverlay = focus;
+        InputMethodManagerInternal.get().hideInputMethod(
+                SoftInputShowHideReason.HIDE_UNSPECIFIED_WINDOW, Display.DEFAULT_DISPLAY);
     }
 
     void launchCompleted(WaitResult result, ActivityRecord record) {
@@ -210,8 +390,11 @@ final class DroidloomTaskBackend {
             mIncarnations.put(task, incarnation);
         }
         Snapshot published = mPublished.get(task);
-        return new Snapshot(task, incarnation, task == mHostFocused, mKeepScreenOn.containsKey(task),
-                mCreatedOver.get(task), published == null ? 0 : published.parent);
+        return new Snapshot(task, incarnation, task == mHostFocused,
+                task == mActivationTarget ? mActivationSerial : 0,
+                mKeepScreenOn.containsKey(task), mCreatedOver.get(task),
+                published == null ? 0 : published.parent,
+                published == null ? null : published.owner);
     }
 
     private ArrayList<Snapshot> snapshot() {
@@ -232,6 +415,9 @@ final class DroidloomTaskBackend {
             mSystemInsets.keySet().retainAll(live.keySet());
             mTransformHints.keySet().retainAll(live.keySet());
             mHostBounds.keySet().retainAll(live.keySet());
+            if (mActivationTarget != null && !live.containsKey(mActivationTarget)) {
+                mActivationTarget = null;
+            }
         }
         return tasks;
     }
@@ -271,10 +457,14 @@ final class DroidloomTaskBackend {
             }
         }
         for (Snapshot task : tasks) {
-            if (!task.ready && !mPublished.containsKey(task.token)) continue;
-            if (task.publish(task.focused && task.token != mFocused && !task.hostFocused) != null) {
+            if (task.owner == null || (!task.ready && !mPublished.containsKey(task.token))) continue;
+            final boolean requested = task.activationSerial > mPublishedActivationSerial;
+            final boolean activate = task.focused
+                    && (requested || (task.token != mFocused && !task.hostFocused));
+            if (task.publish(activate) != null) {
                 mPublished.put(task.token, task);
                 if (task.focused) mFocused = task.token;
+                if (activate && requested) mPublishedActivationSerial = task.activationSerial;
             }
             else { retry = true; break; }
         }
@@ -333,6 +523,7 @@ final class DroidloomTaskBackend {
                 case 1:
                     // Host focus implies the window is shown.
                     setHostHidden(task, false);
+                    mActivationTarget = null;
                     mHostFocused = task;
                     mService.setFocusedTask(task.mTaskId, null /* touchedActivity */);
                     if (!task.isFocused()) mHostFocused = null;
@@ -342,6 +533,12 @@ final class DroidloomTaskBackend {
                             || command[6] <= 0 || command[6] > 16384) return;
                     final Rect bounds = new Rect(0, 0, (int) command[5], (int) command[6]);
                     final Rect asked = mHostBounds.put(task, bounds);
+                    if (!bounds.equals(mNewTaskBounds)) {
+                        mNewTaskBounds = bounds;
+                        // Once a window being resized has settled.
+                        mWorker.removeCallbacks(mWriteNewTaskBounds);
+                        mWorker.postDelayed(mWriteNewTaskBounds, 2000);
+                    }
                     // A resize waits for running transitions. A task that still
                     // has these bounds may leave them for the size asked before.
                     if (task.getBounds().equals(bounds)
@@ -358,6 +555,7 @@ final class DroidloomTaskBackend {
                 case 5:
                     setHostHidden(task, command[4] == 4);
                     if (command[4] == 4) {
+                        if (mActivationTarget == task) mActivationTarget = null;
                         // Hiding a task moves Android's focus to the one below
                         // it, such as the app behind a dialog. That is the
                         // host's doing, not that app asking for the front.
@@ -553,6 +751,37 @@ final class DroidloomTaskBackend {
         mService.mChainTracker.end();
     }
 
+    /**
+     * An activity start from outside {@code task} (a notification tap, widget,
+     * link, or another app) is bringing {@code task} forward. Clear any
+     * host-hidden flag before ActivityStarter moves and resumes it, and request
+     * host activation even if {@code task} was already Android's focused task
+     * while another host window had focus. Under mService.mGlobalLock.
+     */
+    void beforeStartIntoTask(Task task) {
+        if (task == null || !task.isAttached() || task.mTaskId <= 0 || task.mUserId != 0
+                || task.getDisplayId() != 0 || !task.isLeafTask()
+                || !task.isActivityTypeStandard() || task.realActivity == null) {
+            return;
+        }
+        final int flag = TaskFragment.FLAG_FORCE_HIDDEN_FOR_TASK_ORG;
+        if ((task.mForceHiddenFlags & flag) != 0) {
+            final TransitionController transitions = mService.getTransitionController();
+            transitions.collect(task);
+            final ActivityRecord top = task.getTopNonFinishingActivity();
+            if (top != null) {
+                transitions.collect(top);
+            }
+            task.setForceHidden(flag, false);
+        }
+        if (mHostFocused == task) {
+            mHostFocused = null;
+        }
+        mActivationTarget = task;
+        mActivationSerial++;
+        schedule();
+    }
+
     /** Launch through the real ActivityStarter; retain the exact completed record. */
     String launch(String owner, ComponentName component, int user, Rect bounds) throws Exception {
         if (user != 0 || owner == null || !owner.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
@@ -721,7 +950,13 @@ final class DroidloomTaskBackend {
             if (!task.publishInput()) return null;
             mInputPublished.put(task.token, task);
             long[] binding = task.publish(true);
-            if (binding != null) mPublished.put(task.token, task);
+            if (binding != null) {
+                mPublished.put(task.token, task);
+                if (task.focused) mFocused = task.token;
+                if (task.activationSerial > mPublishedActivationSerial) {
+                    mPublishedActivationSerial = task.activationSerial;
+                }
+            }
             schedule();
             return binding;
         });

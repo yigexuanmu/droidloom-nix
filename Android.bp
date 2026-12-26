@@ -61,6 +61,18 @@ android_app {
     lint: { enabled: false },
 }
 
+cc_library_shared {
+    name: "libdroidloom_widgets_jni",
+    system_ext_specific: true,
+    srcs: ["android/framework/droidloom-systemui/jni/DroidloomWidgetsJni.cpp"],
+    header_libs: ["jni_headers"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
 android_app {
     name: "DroidloomSystemUI",
     manifest: "android/framework/droidloom-systemui/AndroidManifest.xml",
@@ -68,6 +80,8 @@ android_app {
         "android/framework/host-channels/src/**/*.java",
         "android/framework/cpu-placement/src/com/android/droidloom/runtime/CpuPlacement.java"],
     resource_dirs: [],
+    jni_libs: ["libdroidloom_widgets_jni"],
+    use_embedded_native_libs: true,
     platform_apis: true,
     system_ext_specific: true,
     privileged: true,
@@ -222,7 +236,8 @@ rust_binary {
     ],
 }
 
-// Camera provider AIDL V4 service: braun's cameras, previews and photos.
+// Camera provider AIDL V4 service: braun's cameras or the host's webcams,
+// previews and photos.
 rust_library {
     name: "libdroidloom_camera",
     crate_name: "droidloom_camera",
@@ -649,23 +664,21 @@ rust_test {
     ],
 }
 
-// Hardware video Codec2 AIDL V2 service backed by host V4L2 M2M codec nodes.
-cc_binary {
-    name: "android.hardware.media.c2-service.droidloom",
+// The Codec2 component shell, decoder interface and component store every
+// Droidloom hardware codec service shares; each backend adds its own sources.
+cc_defaults {
+    name: "droidloom-c2-defaults",
     vendor: true,
     relative_install_path: "hw",
     defaults: [
         "libcodec2-aidl-noisurface-defaults",
     ],
-    init_rc: ["android/device/droidloom_arm64/droidloom-v4l2-c2.rc"],
-    vintf_fragments: ["android/device/droidloom_arm64/droidloom-v4l2-c2.xml"],
     srcs: [
-        "android/media/droidloom-v4l2-c2/Service.cpp",
-        "android/media/droidloom-v4l2-c2/V4l2Component.cpp",
-        "android/media/droidloom-v4l2-c2/V4l2Decoder.cpp",
-        "android/media/droidloom-v4l2-c2/V4l2Device.cpp",
-        "android/media/droidloom-v4l2-c2/V4l2Encoder.cpp",
+        "android/media/droidloom-c2/Component.cpp",
+        "android/media/droidloom-c2/DecoderInterface.cpp",
+        "android/media/droidloom-c2/Store.cpp",
     ],
+    local_include_dirs: ["android/media/droidloom-c2"],
     header_libs: [
         "libarect_headers",
         "libhardware_headers",
@@ -680,6 +693,42 @@ cc_binary {
         "-Wall",
         "-Wextra",
         "-Wno-unused-parameter",
+    ],
+}
+
+// Hardware video Codec2 AIDL V2 service backed by host V4L2 M2M codec nodes.
+cc_binary {
+    name: "android.hardware.media.c2-service.droidloom",
+    defaults: ["droidloom-c2-defaults"],
+    init_rc: ["android/device/droidloom_arm64/droidloom-v4l2-c2.rc"],
+    vintf_fragments: ["android/device/droidloom_arm64/droidloom-v4l2-c2.xml"],
+    srcs: [
+        "android/media/droidloom-v4l2-c2/Service.cpp",
+        "android/media/droidloom-v4l2-c2/V4l2Decoder.cpp",
+        "android/media/droidloom-v4l2-c2/V4l2Device.cpp",
+        "android/media/droidloom-v4l2-c2/V4l2Encoder.cpp",
+    ],
+}
+
+// Hardware video Codec2 AIDL V2 service on the GPU's Vulkan video decode queue
+// (x86_64 cells): pictures decode straight into gralloc buffers.
+cc_binary {
+    name: "android.hardware.media.c2-service.droidloom-vulkan",
+    defaults: ["droidloom-c2-defaults"],
+    init_rc: ["android/device/droidloom_x86_64/droidloom-vulkan-c2.rc"],
+    vintf_fragments: ["android/device/droidloom_x86_64/droidloom-vulkan-c2.xml"],
+    srcs: [
+        "android/media/droidloom-vulkan-c2/H264.cpp",
+        "android/media/droidloom-vulkan-c2/H265.cpp",
+        "android/media/droidloom-vulkan-c2/Service.cpp",
+        "android/media/droidloom-vulkan-c2/VulkanContext.cpp",
+        "android/media/droidloom-vulkan-c2/VulkanDecoder.cpp",
+        "android/media/droidloom-vulkan-c2/Vp9.cpp",
+    ],
+    header_libs: ["vulkan_headers"],
+    shared_libs: [
+        "libui",
+        "libvulkan",
     ],
 }
 

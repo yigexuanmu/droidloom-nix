@@ -42,6 +42,7 @@ PRODUCT_PACKAGES += \
     android.hardware.drm-service.clearkey \
     android.hardware.health-service.example \
     android.hardware.power-service.droidloom \
+    android.hardware.camera.provider-service.droidloom \
     droidloom-authentication-service \
     com.android.hardware.audio.droidloom \
     DroidloomFrameworkDisplayOverlay \
@@ -63,9 +64,12 @@ PRODUCT_PACKAGES += \
     libGLESv1_CM_mesa \
     libGLESv2_mesa \
     vulkan.radeon \
-    vulkan.droidloom
+    vulkan.intel \
+    vulkan.droidloom \
+    android.hardware.media.c2-service.droidloom-vulkan
 
 PRODUCT_COPY_FILES += \
+    vendor/droidloom/android/device/droidloom_x86_64/media_codecs_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_c2.xml \
     vendor/droidloom/android/device/droidloom_arm64/android.hardware.droidloom_input.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.droidloom_input.xml \
     vendor/droidloom/android/device/droidloom_arm64/android.software.activities_on_secondary_displays.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.activities_on_secondary_displays.xml \
     vendor/droidloom/android/device/droidloom_arm64/android.software.app_widgets.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.app_widgets.xml \
@@ -93,6 +97,8 @@ PRODUCT_COPY_FILES += \
 # Games are not held to Android's 60 fps default: SurfaceFlinger rounds it
 # down to a divisor of the host's refresh, 48 fps on a 144 Hz screen.
 # The base names a default ringtone and notification sound, but no alarm.
+# Android loads one Vulkan driver, vulkan.<ro.hardware.vulkan>: RADV here; the
+# supervisor names intel (ANV) for a cell on an Intel GPU.
 PRODUCT_VENDOR_PROPERTIES += \
     debug.graphics.game_default_frame_rate.disabled=true \
     ro.config.alarm_alert=Alarm_Classic.ogg \
