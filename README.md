@@ -208,10 +208,11 @@ file association, and compat symlinks).
 
 | Part | How it is provided | Why |
 | --- | --- | --- |
-| Host binaries (`droidloomd`, `droidloomctl`, the Wayland presenter, the application catalog, the audio/GPU/device brokers, the doctor, and all developer tools) | **Built from source** (`nix/host-package.nix`, the full 44-crate Cargo workspace, `Cargo.lock` pinned) | Ordinary Rust; Nix builds it reproducibly |
+| Host binaries (`droidloomd`, `droidloomctl`, the Wayland presenter, the application catalog, the audio/GPU/device brokers, the doctor, and all developer tools) | **Built from source** (`nix/host-package.nix`, the full 44-crate Cargo workspace, `Cargo.lock` pinned). The package also installs the desktop integration files the pacman runtime package ships: the `org.droidloom.confirm-credential` polkit action and the Denial widget-provider entry | Ordinary Rust; Nix builds it reproducibly |
 | Android system partitions (`system.img`, `system_ext.img`, `product.img`) | **Pinned prebuilt** release packages (`nix/prebuilt-packages.nix`) | Upstream itself consumes these as pinned AOSP CI artifacts (`android/manifest/source-lock*.json`), and rebuilding the vendor partition requires a pinned AOSP 17 Soong build (227 sparse projects, its own toolchains, ~120 GiB disk, multi-hour builds) |
 | Android components (patched SurfaceFlinger, Composer, HALs, SystemUI, IME, native bridge) | **Pinned prebuilt** (inside the release image package, verified at build time) | Same pipeline as above |
 | Android data | **Not packaged** — created on the host filesystem under `/var/lib/droidloom` at runtime | Upstream design: no writable disk images |
+| Droidloom's window (`droidloom-gui`, release 68) | **Not packaged** | A separate Cargo workspace whose toolkit (`denialwm/gpui`) and look (`denial-apps`) are pinned by `gui/SOURCE_LOCK.json`, built by `gui/tool` from sibling git checkouts. Upstream ships it only as a pacman package and notes "a Nix package [is] still to do" (`gui/README.md`). Nothing in the host binaries or the module requires it; Droidloom works through `droidloomctl` alone |
 
 Every artifact is hash-pinned:
 
@@ -323,6 +324,23 @@ it does not refer to the desktop user. When `graphicsBackend` is
 desktop user to start and stop `droidloomd.service` (used by the user
 unit's `ExecStartPre`/`ExecStopPost`).
 
+The host package installs two more system-wide files, as the pacman runtime
+package does:
+
+- `share/polkit-1/actions/org.droidloom.confirm-credential.policy` (release
+  74): the polkit action `org.droidloom.confirm-credential` the supervisor
+  asks for, as root, when Android wants the device credential confirmed and
+  the desktop has no Denial sheet. When it is missing, the request fails and
+  Android keeps the lock; with it, the session's polkit agent asks for the
+  user's own password. On a bare wlroots compositor without a polkit agent
+  no dialog appears — run one (for example `polkit_gnome`) or open Droidloom
+  from Denial.
+- `share/denial/widget-providers/droidloom/provider.json` (release 68): the
+  Denial widget-provider entry. Its `exec` is rewritten to the store's
+  `droidloom-wayland` (the pacman package points it at `/usr/bin`). The
+  module adds `environment.pathsToLink = [ "/share/denial" ]` so it lands in
+  `/run/current-system/sw/share/denial/widget-providers/`.
+
 On purpose, the module does **not** create `/usr/share/droidloom/package.json`
 (the pacman-ownership marker). Its absence puts `droidloomctl` into the
 upstream "source installation" mode: it skips the pacman helper entirely and
@@ -365,10 +383,15 @@ speaks PipeWire, and the default keeps an explicit choice intact.
 #### Android storage
 
 `systemd.tmpfiles.rules` creates the storage layout with the exact
-ownership and modes the supervisor validates: root-owned private parents
-(no group/other write bits anywhere in the ancestor chain), `data/` and
-`metadata/` as direct 0755 directories (Android's system services must
-traverse `/metadata` before init adjusts anything below it).
+ownership and modes the supervisor validates: root-owned ancestors with no
+group/other write bits (`/var/lib/droidloom`, `users/`, and `users/<uid>`
+at 0755, as the upstream helper creates them), the `data_dir` itself private
+(0700, root), and its direct `data/` and `metadata/` directories at 0755
+(Android's system services must traverse `/metadata` before init adjusts
+anything below it). `users/<uid>` is traversable so the presenter, running
+as the desktop user, can read the root-owned 0644 `keep-running-v1.json`
+the daemon writes there for the "keep running when hidden" setting (release
+68).
 
 #### `/usr/bin` compatibility symlinks
 
@@ -425,11 +448,19 @@ upstream `systemctl --user enable droidloom.service`.
   `services.droidloom.graphicsBackend`/`gpu` and rebuild instead.
 - `droidloomctl update` is intentionally inert: system content is owned by
   the Nix store.
+- `droidloomctl reset-data` (release 68) refuses with "reset-data needs the
+  installed package": it delegates to the pacman helper, which is not
+  reachable here. Move `dataDir` in the module configuration (or delete the
+  private `data_dir` directory after stopping Droidloom) to start on fresh
+  storage.
 - The root helper (`droidloom-package-helper`) is not reachable: its entry
   point `/usr/lib/droidloom/droidloom-package-helper` does not exist here
   (there is no pacman package to install it), and the module performs the
   helper's work declaratively anyway, so `droidloomctl start` never invokes
   it.
+- `droidloom-gui` ("Droidloom's window", release 68) is not packaged here;
+  use `droidloomctl` for the same operations. Its settings are stored by
+  `droidloomd` and work regardless of which front end sets them.
 
 ### Updating the prebuilt package pins
 
@@ -463,7 +494,9 @@ $ nix eval --raw '.#nixosConfigurations.test.config.environment.etc."droidloom/c
 Build-time native dependencies, for reference:
 
 - `pkg-config` + `pipewire` — `droidloom-audio`'s build script compiles a
-  small PipeWire client against `libpipewire-0.3`
+  small PipeWire client against `libpipewire-0.3`, and since release 68
+  `droidloom-devices`' build script compiles the webcam PipeWire C adapter
+  against the same headers
 - `glslang` — `droidloom-gpu-server`'s build script compiles the ETC2/ASTC
   compute shaders
 - `mesa` — libgbm for the presenter (the `gbm` crate's default

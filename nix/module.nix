@@ -14,6 +14,10 @@
 #     ownership and modes the supervisor validates (host_storage::check_parent
 #     requires root-owned ancestors without group/other write bits, and
 #     host_storage::validate requires direct data/ and metadata/ directories)
+#   - the desktop integration files the host package lays out for the pacman
+#     runtime package: the org.droidloom.confirm-credential polkit action and
+#     the Denial widget-provider entry under share/ (linked into the system
+#     profile by /share/polkit-1 and pathsToLink below)
 #   - the droidloomd system service and the user session units from
 #     packaging/systemd, with ExecStart paths pointing into the store
 #   - the `droidloom-install-apk.desktop` entry from packaging/arch and its
@@ -566,6 +570,12 @@ in
       installApkEntry
     ];
 
+    # The host package ships the Denial widget-provider entry under
+    # share/denial (release 68); link it into the system profile's share so
+    # Denial's widget picker finds it next to the other providers. polkit's
+    # /share/polkit-1 is linked by the polkit module itself.
+    environment.pathsToLink = [ "/share/denial" ];
+
     # Double-clicking an .apk installs it, as on the pacman installation. The
     # key is a per-mime default so a configuration that prefers another APK
     # handler still merges its own value over this one.
@@ -649,14 +659,22 @@ in
       };
     };
 
-    # Android storage layout, matching host_storage::prepare and
-    # development.rs exactly: root-owned private parents, world-traversable
-    # data/ and metadata/ (Android system services must traverse /metadata
-    # before init adjusts anything below it).
+    # Android storage layout, matching host_storage::prepare and the
+    # upstream helper's root_directory calls exactly: root-owned ancestors
+    # without group/other write bits, and 0755 for the user's directory so
+    # the presenter (running as that user) can read the root-owned 0644
+    # keep-running-v1.json the daemon writes there (release 68). The
+    # data_dir itself stays private (0700, root), while data/ and metadata/
+    # are 0755: Android's system services must traverse /metadata before
+    # init adjusts anything below it.
     systemd.tmpfiles.rules = [
       "d /var/lib/droidloom 0755 root root - -"
       "d /var/lib/droidloom/users 0755 root root - -"
-      "d /var/lib/droidloom/users/${uidStr} 0700 root root - -"
+      "d /var/lib/droidloom/users/${uidStr} 0755 root root - -"
+      # 'z' also resets the mode on existing installations: 'd' only applies
+      # it when creating the directory, and earlier revisions made this one
+      # 0700, which hid keep-running-v1.json from the presenter.
+      "z /var/lib/droidloom/users/${uidStr} 0755 root root - -"
       "d ${dataDir} 0700 root root - -"
       "d ${dataDir}/data 0755 root root - -"
       "d ${dataDir}/metadata 0755 root root - -"

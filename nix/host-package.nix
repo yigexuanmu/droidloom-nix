@@ -70,6 +70,23 @@ rustPlatform.buildRustPackage {
   # sandbox.
   doCheck = false;
 
+  # Desktop integration files the pacman runtime package installs beside the
+  # binaries (tools/droidloom-update/src/package.rs and assemble.rs):
+  #
+  # - the polkit action the supervisor asks for when Android wants the device
+  #   credential confirmed and the desktop has no Denial sheet (release 74);
+  #   polkitd reads it from the system profile's share/polkit-1/actions,
+  # - the Denial widget provider entry, whose exec points at the presenter
+  #   instead of the pacman package's /usr/bin (release 68).
+  postInstall = ''
+    install -Dm644 packaging/org.droidloom.confirm-credential.policy \
+      "$out/share/polkit-1/actions/org.droidloom.confirm-credential.policy"
+    install -Dm644 packaging/arch/droidloom-widget-provider.json \
+      "$out/share/denial/widget-providers/droidloom/provider.json"
+    sed -i "s|/usr/bin/|$out/bin/|g" \
+      "$out/share/denial/widget-providers/droidloom/provider.json"
+  '';
+
   meta = {
     description = "Android applications in native Wayland windows (host runtime)";
     longDescription = ''

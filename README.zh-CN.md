@@ -175,10 +175,11 @@ tmpfiles、systemd 单元、APK 文件关联和兼容软链接）。
 
 | 部分 | 提供方式 | 原因 |
 | --- | --- | --- |
-| 宿主二进制（`droidloomd`、`droidloomctl`、Wayland presenter、应用目录、音频/GPU/设备 broker、doctor 以及全部开发工具） | **从源码构建**（`nix/host-package.nix`，完整的 44 crate Cargo workspace，`Cargo.lock` 锁定） | 普通 Rust 代码，Nix 可以可复现地构建 |
+| 宿主二进制（`droidloomd`、`droidloomctl`、Wayland presenter、应用目录、音频/GPU/设备 broker、doctor 以及全部开发工具） | **从源码构建**（`nix/host-package.nix`，完整的 44 crate Cargo workspace，`Cargo.lock` 锁定）。软件包同时安装 pacman runtime 包携带的桌面集成文件：`org.droidloom.confirm-credential` polkit action 和 Denial widget-provider 条目 | 普通 Rust 代码，Nix 可以可复现地构建 |
 | Android 系统分区（`system.img`、`system_ext.img`、`product.img`） | **锁定预构建**的发布包（`nix/prebuilt-packages.nix`） | 上游本身也把它们当作锁定的 AOSP CI 产物使用（`android/manifest/source-lock*.json`）；重建 vendor 分区需要一次锁定版本的 AOSP 17 Soong 构建（227 个稀疏项目、自有工具链、约 120 GiB 磁盘、数小时构建） |
 | Android 组件（打过补丁的 SurfaceFlinger、Composer、各 HAL、SystemUI、输入法、native bridge） | **锁定预构建**（在发布版 image 包内，构建时校验） | 与上一条相同的流水线 |
 | Android 数据 | **不打包** —— 运行时在宿主文件系统的 `/var/lib/droidloom` 下创建 | 上游设计如此：没有可写磁盘镜像 |
+| Droidloom 自己的窗口（`droidloom-gui`，release 68） | **未打包** | 它是独立的 Cargo workspace，工具包（`denialwm/gpui`）和外观（`denial-apps`）由 `gui/SOURCE_LOCK.json` 锁定，由 `gui/tool` 从相邻的 git 检出构建。上游只以 pacman 包发布它，并在 `gui/README.md` 里注明 Nix 包“还有待完成”。宿主二进制和模块都不依赖它，只用 `droidloomctl` 也能完整使用 Droidloom |
 
 每个产物都有哈希锁定：
 
@@ -280,6 +281,20 @@ node，内容与上游 root helper 写的完全一致。`PEER_UID/GID=1000` 是 
 `/etc/polkit-1/rules.d/49-droidloom.rules` 只授权配置中的桌面用户启停
 `droidloomd.service`（供用户单元的 `ExecStartPre`/`ExecStopPost` 使用）。
 
+宿主软件包还像 pacman runtime 包一样安装两个系统级文件：
+
+- `share/polkit-1/actions/org.droidloom.confirm-credential.policy`（release 74）：
+  当 Android 要求确认设备凭证、而桌面没有 Denial 的 sheet 时，supervisor 以
+  root 身份请求的 polkit action `org.droidloom.confirm-credential`。缺少它时请求
+  会失败，Android 保持锁定；有了它，会话里的 polkit agent 会要求用户输入自己的
+  密码。纯 wlroots 合成器若没运行 polkit agent 就不会弹框——请自行运行一个（例
+  如 `polkit_gnome`），或从 Denial 打开 Droidloom。
+- `share/denial/widget-providers/droidloom/provider.json`（release 68）：Denial
+  widget-provider 条目。其中的 `exec` 会被改写成 store 里的
+  `droidloom-wayland`（pacman 包指向 `/usr/bin`）。模块设置
+  `environment.pathsToLink = [ "/share/denial" ]`，让它出现在
+  `/run/current-system/sw/share/denial/widget-providers/`。
+
 模块**有意不**创建 `/usr/share/droidloom/package.json`（pacman 安装标记）。它的
 缺失让 `droidloomctl` 进入上游的“源码安装”模式：完全跳过 pacman helper，直接驱
 动 systemd 单元。
@@ -314,10 +329,13 @@ broker 依赖 PipeWire，而默认值不会覆盖你的显式选择。
 
 #### Android 存储
 
-`systemd.tmpfiles.rules` 按 supervisor 校验的确切属主与权限创建存储布局：父目录
-归 root 且私有（祖先链上任何位置都不能有组/其他用户的写位），`data/` 与
-`metadata/` 是直接的 0755 目录（Android 的系统服务必须先能穿过 `/metadata`，之
-后才由 init 调整其下的权限）。
+`systemd.tmpfiles.rules` 按 supervisor 校验的确切属主与权限创建存储布局：祖先目录
+归 root 且不带组/其他用户的写位（`/var/lib/droidloom`、`users/` 和
+`users/<uid>` 均为 0755，与上游 helper 的创建方式一致），`data_dir` 本身私有
+（0700，root），其下的 `data/` 与 `metadata/` 是直接的 0755 目录（Android 的系
+统服务必须先能穿过 `/metadata`，之后才由 init 调整其下的权限）。`users/<uid>`
+可被穿越，这样以桌面用户身份运行的 presenter 才能读到守护进程写在那里的
+`keep-running-v1.json`（root 所有，0644），即“隐藏时保持运行”设置（release 68）。
 
 #### `/usr/bin` 兼容软链接
 
@@ -369,10 +387,17 @@ $ droidloomctl status | logs | crashes | dpi | window-mode | backup | stop
 - `droidloomctl gpu` 会提示需要 pacman 软件包（它通过 helper 改写 root 所有的配
   置）；请改为修改 `services.droidloom.graphicsBackend`/`gpu` 后重新构建。
 - `droidloomctl update` 有意保持无效：系统内容归 Nix store 所有。
+- `droidloomctl reset-data`（release 68）会以“reset-data needs the installed
+  package”拒绝执行：它交给 pacman helper 处理，而这里没有 helper。要在全新存储
+  上重来，请修改模块配置里的 `dataDir`（或停止 Droidloom 后删除私有的
+  `data_dir` 目录）。
 - root helper（`droidloom-package-helper`）在此环境不可达：它的入口
   `/usr/lib/droidloom/droidloom-package-helper` 不存在（没有 pacman 包来安装
   它），而模块本身已经以声明式方式完成了 helper 的工作，因此
   `droidloomctl start` 从不调用它。
+- `droidloom-gui`（“Droidloom 的窗口”，release 68）未在此打包；相同的操作可
+  用 `droidloomctl` 完成。它的设置由 `droidloomd` 保存，无论从哪个前端修改都
+  生效。
 
 ### 更新预构建包的锁定
 
@@ -405,7 +430,8 @@ $ nix eval --raw '.#nixosConfigurations.test.config.environment.etc."droidloom/c
 构建期原生依赖一览：
 
 - `pkg-config` + `pipewire` —— `droidloom-audio` 的构建脚本针对
-  `libpipewire-0.3` 编译一个小型 PipeWire 客户端
+  `libpipewire-0.3` 编译一个小型 PipeWire 客户端；自 release 68 起
+  `droidloom-devices` 的构建脚本也针对同一份头文件编译摄像头 PipeWire C 适配层
 - `glslang` —— `droidloom-gpu-server` 的构建脚本编译 ETC2/ASTC compute shader
 - `mesa` —— presenter 需要的 libgbm（`gbm` crate 默认的 `import-wayland`
   feature 还需要 `wayland-server.pc`，所以也要 `wayland`）
