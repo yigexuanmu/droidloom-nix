@@ -234,7 +234,7 @@ file association, and compat symlinks).
 
 | Part | How it is provided | Why |
 | --- | --- | --- |
-| Host binaries (`droidloomd`, `droidloomctl`, the Wayland presenter, the application catalog, the audio/GPU/device brokers, the doctor, and all developer tools) | **Built from source** (`nix/host-package.nix`, the full 44-crate Cargo workspace, `Cargo.lock` pinned). The package also installs the desktop integration files the pacman runtime package ships: the `org.droidloom.confirm-credential` polkit action and the Denial widget-provider entry | Ordinary Rust; Nix builds it reproducibly |
+| Host binaries (`droidloomd`, `droidloomctl`, the Wayland presenter, the application catalog, the audio/GPU/device brokers, the doctor, and all developer tools) | **Built from source** (`nix/host-package.nix`, the full 45-crate Cargo workspace, `Cargo.lock` pinned). The package also installs the desktop integration files the pacman runtime package ships: the `org.droidloom.confirm-credential` polkit action and the Denial widget-provider entry | Ordinary Rust; Nix builds it reproducibly |
 | Android system partitions (`system.img`, `system_ext.img`, `product.img`) | **Pinned prebuilt** release packages (`nix/prebuilt-packages.nix`) | Upstream itself consumes these as pinned AOSP CI artifacts (`android/manifest/source-lock*.json`), and rebuilding the vendor partition requires a pinned AOSP 17 Soong build (227 sparse projects, its own toolchains, ~120 GiB disk, multi-hour builds) |
 | Android components (patched SurfaceFlinger, Composer, HALs, SystemUI, IME, native bridge) | **Pinned prebuilt** (inside the release image package, verified at build time) | Same pipeline as above |
 | Android data | **Not packaged** — created on the host filesystem under `/var/lib/droidloom` at runtime | Upstream design: no writable disk images |
@@ -310,15 +310,18 @@ once the presenter is live.
 | `services.droidloom.renderNode` | `/dev/dri/renderD128` | The only DRM render node exposed to Android |
 | `services.droidloom.graphicsBackend` | `"drm"` | `drm`, `drm_dma_heap`, `kgsl_dma_heap`, or `forwarding` (NVIDIA) |
 | `services.droidloom.gpu` | `null` | PCI address of the forwarded GPU; required for `forwarding` |
-| `services.droidloom.gapps` | `null` | Google apps add-on tree (from the upstream `droidloom-gapps` tool). May only join a cell whose Android data has never booted |
+| `services.droidloom.gapps` | `null` | Google apps add-on tree (from the upstream `droidloom-gapps` tool). May only join a cell whose Android data has never booted; mutually exclusive with `microg` |
+| `services.droidloom.microg` | `null` | microG add-on tree (from `droidloom-gapps build-microg`), mutually exclusive with `gapps`. Also requires fresh Android data |
+| `services.droidloom.isolatedRoot` | `false` | Make Android's root an ordinary host user (`isolated_root` in `cell.json`, release 75). Needs Linux 6.9+ with BPF fs delegation and an idmapped-mount-capable data filesystem |
+| `services.droidloom.hostContacts` | `false` | Give Android the host's vCard contacts (`host_contacts` in `cell.json`, release 75), read from `$XDG_DATA_HOME/contacts` or `$HOME/.local/share/contacts` |
 | `services.droidloom.autoStart` | `false` | Link the session into `graphical-session.target` |
 | `services.droidloom.enableUsrBinCompat` | `true` | Create the `/usr/bin` compat symlinks (see below) |
 | `services.droidloom.cellSpec` | `{ }` | Extra attributes merged into the generated `cell.json` (validated by `CellSpec`, unknown fields rejected) |
 
 The module asserts that `security.polkit.enable` is on, that the configured
-user exists with an explicit UID, and that `gpu`/`graphicsBackend` agree.
-It warns when the user is not in the `video` group (the presenter opens the
-render node directly).
+user exists with an explicit UID, that `gpu`/`graphicsBackend` agree, and that
+`gapps`/`microg` are not both set. It warns when the user is not in the `video`
+group (the presenter opens the render node directly).
 
 ### How the NixOS adaptation works
 
@@ -335,16 +338,17 @@ packaging pipeline ships as `cell-template.json`), with:
   `image_dir`/`vendor_image` point into the merged image directory. The
   rewrite runs after `cellSpec` is merged, so overrides written in template
   style keep working,
-- `shared_storage_directories` emptied (the pacman template does the same;
-  folder sharing is expressed via `share_user_folders` and per-user
-  overrides).
+- `isolated_root` and `host_contacts` set from the module options (both
+  default to `false`, as upstream), alongside `gapps_dir` when an add-on is
+  configured. The template's `android_file_overrides` entries carry
+  `only_with: "host_contacts"`, so the packaged ContactsProvider.apk is
+  mounted only when `hostContacts` is enabled.
 
-`/etc/droidloom/runtime.env` carries the presenter's socket peer
-expectations and the render node, exactly as the upstream root helper
-writes it. `PEER_UID/GID=1000` is Android's `AID_SYSTEM`, which on the
-preview's shared kernel (no user namespace) is literally host UID 1000 —
-it does not refer to the desktop user. When `graphicsBackend` is
-`forwarding`, `DROIDLOOM_GPU` is exported for the GPU server.
+`/etc/droidloom/runtime.env` carries the render node, exactly as the upstream
+root helper writes it. Release 75 removed `DROIDLOOM_HOST_PEER_PID/UID/GID`
+when `isolated_root` arrived; the presenter no longer compares peer IDs.
+When `graphicsBackend` is `forwarding`, `DROIDLOOM_GPU` is exported for the
+GPU server.
 
 `/etc/polkit-1/rules.d/49-droidloom.rules` authorizes only the configured
 desktop user to start and stop `droidloomd.service` (used by the user
@@ -384,7 +388,8 @@ The system service `droidloomd.service` and the user session units mirror
 - socket-activated user endpoints for audio and media volume, GPU
   forwarding, and the device broker (`audio.sock`, `volume.sock`,
   `gpu.sock`, `haptics.sock`, `camera.sock`, `fingerprint.sock`,
-  `credential.sock`, `location.sock`, `brightness.sock`),
+  `credential.sock`, `location.sock`, `brightness.sock`, `contacts.sock`
+  (release 75; bound into Android only when `hostContacts` is enabled)),
 - `ConditionEnvironment = "!XDG_SESSION_TYPE=x11"` and
   `After = graphical-session.target` on the presenter unit, as upstream
   ships them since release 60,
@@ -469,9 +474,14 @@ upstream `systemctl --user enable droidloom.service`.
   the published packages, commit, and `nixos-rebuild switch`. Stop Droidloom
   first (`droidloomctl stop`): the pacman pre-transaction hook does the same
   check, but there is no hook to run it for you.
-- `droidloomctl gpu` reports that it needs the pacman package (it rewrites
-  root-owned configuration through the helper); change
-  `services.droidloom.graphicsBackend`/`gpu` and rebuild instead.
+- `droidloomctl gpu`, `isolation`, and `contacts` (release 75) report that
+  they need the installed pacman package, because they rewrite root-owned
+  configuration through the helper. Set
+  `services.droidloom.graphicsBackend`/`gpu`, `isolatedRoot`, and
+  `hostContacts` in the module configuration and rebuild instead. Unlike
+  the helper, the module does not pre-check the kernel and data filesystem
+  when `isolatedRoot = true`; the supervisor reports the reason if the host
+  cannot support it.
 - `droidloomctl update` is intentionally inert: system content is owned by
   the Nix store.
 - `droidloomctl reset-data` (release 68) refuses with "reset-data needs the

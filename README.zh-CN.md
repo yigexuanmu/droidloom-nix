@@ -175,7 +175,7 @@ tmpfiles、systemd 单元、APK 文件关联和兼容软链接）。
 
 | 部分 | 提供方式 | 原因 |
 | --- | --- | --- |
-| 宿主二进制（`droidloomd`、`droidloomctl`、Wayland presenter、应用目录、音频/GPU/设备 broker、doctor 以及全部开发工具） | **从源码构建**（`nix/host-package.nix`，完整的 44 crate Cargo workspace，`Cargo.lock` 锁定）。软件包同时安装 pacman runtime 包携带的桌面集成文件：`org.droidloom.confirm-credential` polkit action 和 Denial widget-provider 条目 | 普通 Rust 代码，Nix 可以可复现地构建 |
+| 宿主二进制（`droidloomd`、`droidloomctl`、Wayland presenter、应用目录、音频/GPU/设备 broker、doctor 以及全部开发工具） | **从源码构建**（`nix/host-package.nix`，完整的 45 crate Cargo workspace，`Cargo.lock` 锁定）。软件包同时安装 pacman runtime 包携带的桌面集成文件：`org.droidloom.confirm-credential` polkit action 和 Denial widget-provider 条目 | 普通 Rust 代码，Nix 可以可复现地构建 |
 | Android 系统分区（`system.img`、`system_ext.img`、`product.img`） | **锁定预构建**的发布包（`nix/prebuilt-packages.nix`） | 上游本身也把它们当作锁定的 AOSP CI 产物使用（`android/manifest/source-lock*.json`）；重建 vendor 分区需要一次锁定版本的 AOSP 17 Soong 构建（227 个稀疏项目、自有工具链、约 120 GiB 磁盘、数小时构建） |
 | Android 组件（打过补丁的 SurfaceFlinger、Composer、各 HAL、SystemUI、输入法、native bridge） | **锁定预构建**（在发布版 image 包内，构建时校验） | 与上一条相同的流水线 |
 | Android 数据 | **不打包** —— 运行时在宿主文件系统的 `/var/lib/droidloom` 下创建 | 上游设计如此：没有可写磁盘镜像 |
@@ -247,14 +247,17 @@ $ droidloomctl launch com.android.settings
 | `services.droidloom.renderNode` | `/dev/dri/renderD128` | 暴露给 Android 的唯一 DRM render node |
 | `services.droidloom.graphicsBackend` | `"drm"` | `drm`、`drm_dma_heap`、`kgsl_dma_heap` 或 `forwarding`（NVIDIA） |
 | `services.droidloom.gpu` | `null` | 被转发 GPU 的 PCI 地址；`forwarding` 时必填 |
-| `services.droidloom.gapps` | `null` | Google 应用附加树（来自上游 `droidloom-gapps` 工具）。只能加入从未启动过 Android 数据的 cell |
+| `services.droidloom.gapps` | `null` | Google 应用附加树（来自上游 `droidloom-gapps` 工具）。只能加入从未启动过 Android 数据的 cell；与 `microg` 互斥 |
+| `services.droidloom.microg` | `null` | microG 附加树（来自 `droidloom-gapps build-microg`），与 `gapps` 互斥，同样要求全新的 Android 数据 |
+| `services.droidloom.isolatedRoot` | `false` | 让 Android 的 root 成为宿主上的普通用户（release 75 的 `isolated_root`）。需要 Linux 6.9+ 且内核支持 BPF fs 委派，数据文件系统需支持 idmapped mount |
+| `services.droidloom.hostContacts` | `false` | 让 Android 使用宿主的 vCard 联系人（release 75 的 `host_contacts`），从 `$XDG_DATA_HOME/contacts` 或 `$HOME/.local/share/contacts` 读取 |
 | `services.droidloom.autoStart` | `false` | 把会话链接进 `graphical-session.target` |
 | `services.droidloom.enableUsrBinCompat` | `true` | 创建 `/usr/bin` 兼容软链接（见下） |
 | `services.droidloom.cellSpec` | `{ }` | 额外合并进生成的 `cell.json` 的属性（由 `CellSpec` 校验，未知字段会被拒绝） |
 
 模块会断言 `security.polkit.enable` 已开启、配置的用户存在且有显式 UID、
-`gpu` 与 `graphicsBackend` 相互匹配。用户不在 `video` 组时给出警告（presenter
-直接打开 render node）。
+`gpu` 与 `graphicsBackend` 相互匹配，且 `gapps` 与 `microg` 不能同时设置。用户
+不在 `video` 组时给出警告（presenter 直接打开 render node）。
 
 ### NixOS 适配的工作原理
 
@@ -269,14 +272,16 @@ $ droidloomctl launch com.android.settings
   `/usr/lib/droidloom/storage` 指向 image 包的目录树，`image_dir`/`vendor_image`
   指向合并后的镜像目录。重写在合并 `cellSpec` 之后进行，所以按模板风格写的覆盖值
   依然有效，
-- `shared_storage_directories` 置空（pacman 模板也这样做；文件夹共享通过
-  `share_user_folders` 和按用户的覆盖来表达）。
+- `isolated_root` 与 `host_contacts` 取自模块选项（与上游一样默认均为
+  `false`），配置附加包时还会设置 `gapps_dir`。模板中
+  `android_file_overrides` 的条目带有 `only_with: "host_contacts"`，因此只有
+  启用 `hostContacts` 时才会挂载打包的 ContactsProvider.apk。
 
-`/etc/droidloom/runtime.env` 携带 presenter 期望的套接字对端身份和 render
-node，内容与上游 root helper 写的完全一致。`PEER_UID/GID=1000` 是 Android 的
-`AID_SYSTEM`，在预览版的共享内核上（没有 user namespace）它就是宿主的 UID
-1000——它与桌面用户无关。`graphicsBackend` 为 `forwarding` 时会额外导出
-`DROIDLOOM_GPU` 供 GPU server 使用。
+`/etc/droidloom/runtime.env` 携带 render node，内容与上游 root helper 写的
+完全一致。release 75 随着 `isolated_root` 的引入移除了
+`DROIDLOOM_HOST_PEER_PID/UID/GID`，presenter 不再比对对端身份。
+`graphicsBackend` 为 `forwarding` 时会额外导出 `DROIDLOOM_GPU` 供 GPU server
+使用。
 
 `/etc/polkit-1/rules.d/49-droidloom.rules` 只授权配置中的桌面用户启停
 `droidloomd.service`（供用户单元的 `ExecStartPre`/`ExecStopPost` 使用）。
@@ -309,7 +314,8 @@ store 路径，包括：
   Android netd 的 BPF attach 失败；上游单元注释专门说明了这一点，模块保留该委派，
 - 音频与媒体音量、GPU 转发、设备 broker 的套接字激活用户端点（`audio.sock`、
   `volume.sock`、`gpu.sock`、`haptics.sock`、`camera.sock`、`fingerprint.sock`、
-  `credential.sock`、`location.sock`、`brightness.sock`），
+  `credential.sock`、`location.sock`、`brightness.sock`、`contacts.sock`
+  （release 75；仅在启用 `hostContacts` 时绑定进 Android）），
 - presenter 单元上的 `ConditionEnvironment = "!XDG_SESSION_TYPE=x11"` 和
   `After = graphical-session.target`，与上游自 release 60 起一致，
 - presenter 单元上的 `Requires = droidloom-audio.socket droidloom-gpu.socket
@@ -384,8 +390,11 @@ $ droidloomctl status | logs | crashes | dpi | window-mode | backup | stop
   `nix/update-prebuilt-hashes.sh` 重新锁定发布包，提交，然后
   `nixos-rebuild switch`。请先停止 Droidloom（`droidloomctl stop`）：pacman 的
   pre-transaction hook 会做同样的检查，但这里没有 hook 替你执行。
-- `droidloomctl gpu` 会提示需要 pacman 软件包（它通过 helper 改写 root 所有的配
-  置）；请改为修改 `services.droidloom.graphicsBackend`/`gpu` 后重新构建。
+- `droidloomctl gpu`、`isolation`、`contacts`（release 75）会提示需要已安装的
+  pacman 软件包（它们通过 helper 改写 root 所有的配置）；请改为在模块配置中设置
+  `services.droidloom.graphicsBackend`/`gpu`、`isolatedRoot` 和 `hostContacts`
+  后重新构建。与 helper 不同，模块在 `isolatedRoot = true` 时不会预先检查内核和
+  数据文件系统；若宿主不支持，supervisor 会报出原因。
 - `droidloomctl update` 有意保持无效：系统内容归 Nix store 所有。
 - `droidloomctl reset-data`（release 68）会以“reset-data needs the installed
   package”拒绝执行：它交给 pacman helper 处理，而这里没有 helper。要在全新存储

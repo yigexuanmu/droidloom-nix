@@ -1,7 +1,7 @@
 # Builds every host binary of the Droidloom workspace from the source tree
 # this flake lives in.
 #
-# What gets built: the full Cargo workspace (44 members), which includes the
+# What gets built: the full Cargo workspace (45 members), which includes the
 # nine runtime binaries upstream installs (droidloomd, droidloomctl,
 # droidloom-supervisor, droidloom-wayland, droidloom-applications,
 # droidloom-audio, droidloom-gpu-server, droidloom-devices, droidloom-doctor),
@@ -29,7 +29,7 @@ rustPlatform.buildRustPackage {
   pname = "droidloom";
   inherit version src;
 
-  # Cargo.lock is complete (239 packages, all registry dependencies carry
+  # Cargo.lock is complete (253 packages, all registry dependencies carry
   # checksums, no git dependencies, no [patch] section), so vendoring works
   # without outputHashes.
   cargoLock.lockFile = "${src}/Cargo.lock";

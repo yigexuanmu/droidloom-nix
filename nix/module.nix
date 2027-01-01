@@ -97,16 +97,12 @@ let
     path;
 
   # runtime.env, byte-for-byte what droidloom-package-helper's environment()
-  # writes: the presenter validates its Denial endpoint peer against these
-  # values. PEER_PID=0 is the development wildcard; PEER_UID/GID=1000 is
-  # Android's AID_SYSTEM, which on the preview's shared kernel (no user
-  # namespace) is literally host UID/GID 1000 - it does not refer to the
-  # desktop user.
+  # writes (release 75 dropped the DROIDLOOM_HOST_PEER_* variables when
+  # isolated_root arrived and the presenter no longer compares peer IDs):
+  # the single DRM render node exposed to Android, plus the GPU-server
+  # settings when forwarding is selected.
   runtimeEnv = lib.concatStringsSep "\n" (
     [
-      "DROIDLOOM_HOST_PEER_PID=0"
-      "DROIDLOOM_HOST_PEER_UID=1000"
-      "DROIDLOOM_HOST_PEER_GID=1000"
       "DROIDLOOM_RENDER_NODE=${cfg.renderNode}"
     ]
     ++ lib.optionals (cfg.graphicsBackend == "forwarding") [
@@ -150,10 +146,19 @@ let
       forwarding = lib.optionalAttrs (cfg.gpu != null) {
         gpu = cfg.gpu;
       };
-      gapps = lib.optionalAttrs (cfg.gapps != null) {
-        gapps_dir = toString cfg.gapps;
+      # CellSpec has one add-on path field (gapps_dir); the supervisor infers
+      # the variant (GApps or microG) from the add-on's manifest.json.
+      addon = if cfg.gapps != null then cfg.gapps else cfg.microg;
+      addonSpec = lib.optionalAttrs (addon != null) {
+        gapps_dir = toString addon;
       };
-      merged = lib.recursiveUpdate (cellTemplate // machine // graphics // forwarding // gapps) cfg.cellSpec;
+      choices = {
+        isolated_root = cfg.isolatedRoot;
+        host_contacts = cfg.hostContacts;
+      };
+      merged = lib.recursiveUpdate
+        (cellTemplate // machine // graphics // forwarding // addonSpec // choices)
+        cfg.cellSpec;
 
       rewriteOverride = override: override // { source = rewritePath override.source; };
     in
@@ -372,7 +377,7 @@ let
     };
 
     droidloom-devices = {
-      description = "Droidloom host haptics, camera, fingerprint, location and brightness broker";
+      description = "Droidloom host haptics, camera, fingerprint, location, brightness and contacts broker";
       partOf = [ "droidloom.service" ];
       requires = [ "droidloom-devices.socket" ];
       serviceConfig = {
@@ -412,7 +417,7 @@ let
     };
 
     droidloom-devices = {
-      description = "Droidloom private Android haptics, camera, fingerprint, credential, location and brightness endpoints";
+      description = "Droidloom private Android haptics, camera, fingerprint, credential, location, brightness and contacts endpoints";
       partOf = [ "droidloom.service" ];
       socketConfig = {
         ListenSequentialPacket = [
@@ -422,6 +427,8 @@ let
           "%t/droidloom/credential.sock"
           "%t/droidloom/location.sock"
           "%t/droidloom/brightness.sock"
+          # Release 75: bound into Android only when host_contacts is on.
+          "%t/droidloom/contacts.sock"
         ];
         SocketMode = "0666";
         DirectoryMode = "0700";
@@ -521,7 +528,46 @@ in
         Optional Google apps add-on produced by the upstream
         droidloom-gapps tool (a directory containing manifest.json and
         images/). Google apps can only join a cell whose Android data has
-        never booted, so enable this before the first start.
+        never booted, so enable this before the first start. Mutually
+        exclusive with `microg`.
+      '';
+    };
+
+    microg = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        Optional microG add-on produced by the upstream
+        `droidloom-gapps build-microg` tool (a directory containing
+        manifest.json and images/), mutually exclusive with `gapps`. Like Google apps,
+        it can only join a cell whose Android data has never booted.
+      '';
+    };
+
+    isolatedRoot = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Make Android's root an ordinary user of the host (release 75's
+        `isolated_root` in cell.json): a user namespace owns the cell's
+        namespaces, and the host performs only the privileged operations
+        the kernel grants to its own root. Requires a kernel with BPF
+        filesystem delegation (Linux 6.9 or newer) and a data filesystem
+        supporting idmapped mounts (ext4, f2fs, btrfs, xfs, erofs, tmpfs);
+        Android refuses to start otherwise. Off by default, as upstream.
+      '';
+    };
+
+    hostContacts = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Give Android the host's vCard contacts (release 75's
+        `host_contacts` in cell.json): mounts the packaged
+        ContactsProvider.apk and binds the contacts broker socket into the
+        cell. The broker reads vCard files from the desktop user's
+        `$XDG_DATA_HOME/contacts` (or `$HOME/.local/share/contacts`).
+        Off by default, as upstream.
       '';
     };
 
@@ -628,6 +674,10 @@ in
       {
         assertion = (cfg.gpu != null) == (cfg.graphicsBackend == "forwarding");
         message = "services.droidloom: graphicsBackend 'forwarding' requires gpu (a PCI address), and gpu requires graphicsBackend 'forwarding'.";
+      }
+      {
+        assertion = !(cfg.gapps != null && cfg.microg != null);
+        message = "services.droidloom: gapps and microg are mutually exclusive (both replace Android's service add-on partition images).";
       }
       {
         assertion =
