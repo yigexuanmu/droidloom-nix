@@ -2,41 +2,41 @@
   "comment": "Pinned Droidloom release packages from https://github.com/denialwm/droidloom/releases/download/packages. Each component keeps the version Droidloom publishes for it: the base partitions change far less often than the image and runtime, so they stay at their last rebuild. Regenerate with nix/update-prebuilt-hashes.sh.",
   "architectures": {
     "x86_64": {
-      "image": {
-        "version": "0.1.0-74",
-        "sha256": "24be4c5d63e983edad244959abb82cc285bed8d688a3d227c4043285c9145f66"
-      },
       "runtime": {
-        "version": "0.1.0-74",
-        "sha256": "9ee8de547b472f82ea6dbcb17530e93bb3766473668ab554edfd955f808d1375"
+        "version": "0.1.0-75",
+        "sha256": "32b285360de245f843f78bda8f512d03479bbcaed2c9a643b9143c5eda16676d"
+      },
+      "image": {
+        "version": "0.1.0-75",
+        "sha256": "a2a2cfcd1f2ddd0e8baa28848886e292e4d315720b5f6702ad4800ea62c732ff"
       },
       "base": {
-        "version": "0.1.0-65",
-        "sha256": "13704ff26555a9daa4243bcbb6c53e55b6059d8e82b7a7d6b34a4b6e2d4f666e"
+        "version": "0.1.0-75",
+        "sha256": "8187c7e9c1d78d346e7e0ae0c9f6060ec751443ed75b16f7ae6f5d392c235841"
       },
       "partitions": {
-        "product.img": "d753e625700fbae949f5b6b78614f3a1d04503c4765bdc654f229c3e3e7195d4",
-        "system.img": "9e0122d792ccb1b0fbb9324e9641796a7c94ece3dbfa518ef9f0f30663972401",
-        "system_ext.img": "0f719b318ed03b5b471393accf19d3c71d9053354c9cccf94d91777e0f52274d"
+        "product.img": "b619ff92f8603efceb99040a8b9fe99d82c872390921e14e8d590ff141a62a3c",
+        "system.img": "82e89f2a919a7d67d4664ca6f925751727bf8ae3f11cb2f31d7766fe4d0dffef",
+        "system_ext.img": "f504612587e60aee1bfdd7f81b68bdd469673b5e68a99ca8f9c5407ad4e6d554"
       }
     },
     "aarch64": {
-      "image": {
-        "version": "0.1.0-74",
-        "sha256": "86ffe60a89088e2bc72d98cb262ae0b1ea780ed703089603ac0ea366ecfa398d"
-      },
       "runtime": {
-        "version": "0.1.0-74",
-        "sha256": "9614d2068ccdf0c51a72104e4502d62cca35d5f2a8788f9a7713e52a6eb00c06"
+        "version": "0.1.0-75",
+        "sha256": "3ea47e232eaa1c6b3285664706cba01a9c5d94c1eea214218c23cf9cc2cadc58"
+      },
+      "image": {
+        "version": "0.1.0-75",
+        "sha256": "2c8b44442b0ced017aab18e1858066b41c4f0adc7904e159233352c877305b9e"
       },
       "base": {
-        "version": "0.1.0-49",
-        "sha256": "40712a6eb1bcc451c8c4bdd2ca5b2951f845d041c4746a4bb2a07b3259b49473"
+        "version": "0.1.0-75",
+        "sha256": "d4a5d5df2744db0cdaa29785ac939f3250df870153e550fb885421ac3c7bfdb5"
       },
       "partitions": {
-        "product.img": "376a439a8ce38d74f0f5993ce679f2cc13059d91f10270abe6da8f6ff7fe7513",
-        "system.img": "7f55209f19dcad75f68e86322484b6c63a389d2b9e6a911ecec4515113644327",
-        "system_ext.img": "ae33e66aea99f1381810c640a63d0e6dfc6015d6dad67c736351210ff68beb20"
+        "product.img": "a17776d576d14cdedee1eb9d5b10d1e00682b1091dc1857be2f7fc447fb5dcd3",
+        "system.img": "7b909724e8b6e2d95ff239bebdf309d1c3641561bf3ab712ce62ac31eac91652",
+        "system_ext.img": "61f5fbeda80fa50308fb995805266a619fc401985add98f47b1962b4900b5a58"
       }
     }
   }
