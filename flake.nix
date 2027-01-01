@@ -69,6 +69,7 @@
         final: _prev: {
           droidloom = self.packages.${final.system}.droidloom;
           droidloom-android = self.packages.${final.system}.droidloom-android;
+          droidloom-gui = self.packages.${final.system}.droidloom-gui;
         };
 
       packages = forAllSystems (
@@ -86,11 +87,18 @@
             src = hostSourceFilter { lib = nixpkgs.lib; };
             version = versionString;
           };
+
+          # Droidloom's window, built from the separate gui/ workspace against
+          # the gpui and denial-apps commits gui/SOURCE_LOCK.json pins.
+          gui = callPackage ./nix/gui-package.nix {
+            version = versionString;
+          };
         in
         {
           # Host binaries (droidloomd, droidloomctl, presenter, catalog, ...)
           # built from the source tree this flake lives in.
           droidloom = host;
+          droidloom-gui = gui;
 
           # Extracted upstream release packages.
           droidloom-android-base = prebuilt.base;
@@ -130,6 +138,7 @@
                 user = "alice";
                 package = self.packages.${pkgs.system}.droidloom;
                 imagePackage = self.packages.${pkgs.system}.droidloom-android;
+                guiPackage = self.packages.${pkgs.system}.droidloom-gui;
               };
               # Minimal bootable skeleton so `nix flake check` can build the
               # system closure; the Droidloom module itself is what is under
@@ -166,11 +175,12 @@
         }
       );
 
-      # `nix flake check` builds the host package and the activated Android
-      # tree, which is the complete packaging pipeline minus the NixOS module
-      # evaluation (covered by nixosConfigurations.test).
+      # `nix flake check` builds the host package, Droidloom's window and the
+      # activated Android tree, which is the complete packaging pipeline minus
+      # the NixOS module evaluation (covered by nixosConfigurations.test).
       checks = forAllSystems (system: {
         droidloom = self.packages.${system}.droidloom;
+        droidloom-gui = self.packages.${system}.droidloom-gui;
         droidloom-android = self.packages.${system}.droidloom-android;
       });
     };

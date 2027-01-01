@@ -22,6 +22,8 @@
 #     packaging/systemd, with ExecStart paths pointing into the store
 #   - the `droidloom-install-apk.desktop` entry from packaging/arch and its
 #     MIME registration, so an .apk installs with a double-click (release 63)
+#   - `droidloom-gui` ("Droidloom's window", release 68) and its desktop
+#     launcher, built from the separate gui/ workspace
 #   - /usr/bin compat symlinks for the paths the binaries hardcode at
 #     compile time (no source modification; see usrBinCompat)
 #
@@ -461,6 +463,17 @@ in
       defaultText = lib.literalExpression "pkgs.droidloom-android";
     };
 
+    guiPackage = lib.mkOption {
+      type = lib.types.package;
+      description = ''
+        Droidloom's window (`droidloom-gui`), built from the separate gui/
+        Cargo workspace. It talks to /run/droidloom/control.sock and calls
+        `droidloomctl` by bare name, so it needs no further configuration.
+      '';
+      default = pkgs.droidloom-gui or (throw "services.droidloom: set services.droidloom.guiPackage explicitly, or enable the overlay from this flake (overlays.default)");
+      defaultText = lib.literalExpression "pkgs.droidloom-gui";
+    };
+
     user = lib.mkOption {
       type = lib.types.str;
       description = ''
@@ -613,6 +626,7 @@ in
     # `droidloomctl start` workflow would not.
     environment.systemPackages = [
       cfg.package
+      cfg.guiPackage
       installApkEntry
     ];
 

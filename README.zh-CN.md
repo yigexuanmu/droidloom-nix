@@ -179,7 +179,7 @@ tmpfiles、systemd 单元、APK 文件关联和兼容软链接）。
 | Android 系统分区（`system.img`、`system_ext.img`、`product.img`） | **锁定预构建**的发布包（`nix/prebuilt-packages.nix`） | 上游本身也把它们当作锁定的 AOSP CI 产物使用（`android/manifest/source-lock*.json`）；重建 vendor 分区需要一次锁定版本的 AOSP 17 Soong 构建（227 个稀疏项目、自有工具链、约 120 GiB 磁盘、数小时构建） |
 | Android 组件（打过补丁的 SurfaceFlinger、Composer、各 HAL、SystemUI、输入法、native bridge） | **锁定预构建**（在发布版 image 包内，构建时校验） | 与上一条相同的流水线 |
 | Android 数据 | **不打包** —— 运行时在宿主文件系统的 `/var/lib/droidloom` 下创建 | 上游设计如此：没有可写磁盘镜像 |
-| Droidloom 自己的窗口（`droidloom-gui`，release 68） | **未打包** | 它是独立的 Cargo workspace，工具包（`denialwm/gpui`）和外观（`denial-apps`）由 `gui/SOURCE_LOCK.json` 锁定，由 `gui/tool` 从相邻的 git 检出构建。上游只以 pacman 包发布它，并在 `gui/README.md` 里注明 Nix 包“还有待完成”。宿主二进制和模块都不依赖它，只用 `droidloomctl` 也能完整使用 Droidloom |
+| Droidloom 自己的窗口（`droidloom-gui`，release 68） | **从源码构建**（`nix/gui-package.nix`，独立的 `gui/` workspace，从 `gui/SOURCE_LOCK.json` 锁定的提交拉取 `denial-apps` 与 `gpui`）。安装 `droidloom-gui`、`org.droidloom.Droidloom.desktop` 和 `SOURCE_LOCK.json` | Nix 复现 `gui/tool` 的相邻检出布局，git 依赖由 `gui/Cargo.lock` 锁定，构建时无需网络 |
 
 每个产物都有哈希锁定：
 
@@ -242,6 +242,7 @@ $ droidloomctl launch com.android.settings
 | `services.droidloom.enable` | `false` | 启用运行时、单元和配置 |
 | `services.droidloom.package` | `pkgs.droidloom` | 宿主软件包（来自本 flake 的 overlay，也可显式指定） |
 | `services.droidloom.imagePackage` | `pkgs.droidloom-android` | 激活后的 Android 树（base 分区 + vendor 分区 + 组件） |
+| `services.droidloom.guiPackage` | `pkgs.droidloom-gui` | Droidloom 自己的窗口（`droidloom-gui`）及其桌面启动器 |
 | `services.droidloom.user` | — | 拥有该 cell 的桌面用户。**必须显式设置 `uid`**（NixOS 只在激活阶段分配自动 UID，而 cell 规格在求值阶段就把 UID 写进去了） |
 | `services.droidloom.dataDir` | `/var/lib/droidloom/users/<uid>/data` | 存放 Android 直接使用的 `data/` 和 `metadata/` 的宿主目录 |
 | `services.droidloom.renderNode` | `/dev/dri/renderD128` | 暴露给 Android 的唯一 DRM render node |
@@ -404,9 +405,11 @@ $ droidloomctl status | logs | crashes | dpi | window-mode | backup | stop
   `/usr/lib/droidloom/droidloom-package-helper` 不存在（没有 pacman 包来安装
   它），而模块本身已经以声明式方式完成了 helper 的工作，因此
   `droidloomctl start` 从不调用它。
-- `droidloom-gui`（“Droidloom 的窗口”，release 68）未在此打包；相同的操作可
-  用 `droidloomctl` 完成。它的设置由 `droidloomd` 保存，无论从哪个前端修改都
-  生效。
+- `droidloom-gui`（“Droidloom 的窗口”，release 68）已在此打包（`nix/gui-package.nix`）
+  并通过 `services.droidloom.guiPackage` 安装：它与 upstream 发布的窗口是同一个前
+  端，从 `gui/` workspace 针对 `gui/SOURCE_LOCK.json` 锁定的 gpui 与 denial-apps
+  提交构建。与 pacman 安装一样，当系统安装了 braun 来提供摄像头时，Webcams 开关会
+  隐藏（这里没有 braun，因此开关可用）。
 
 ### 更新预构建包的锁定
 

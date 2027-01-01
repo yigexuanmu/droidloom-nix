@@ -238,7 +238,7 @@ file association, and compat symlinks).
 | Android system partitions (`system.img`, `system_ext.img`, `product.img`) | **Pinned prebuilt** release packages (`nix/prebuilt-packages.nix`) | Upstream itself consumes these as pinned AOSP CI artifacts (`android/manifest/source-lock*.json`), and rebuilding the vendor partition requires a pinned AOSP 17 Soong build (227 sparse projects, its own toolchains, ~120 GiB disk, multi-hour builds) |
 | Android components (patched SurfaceFlinger, Composer, HALs, SystemUI, IME, native bridge) | **Pinned prebuilt** (inside the release image package, verified at build time) | Same pipeline as above |
 | Android data | **Not packaged** — created on the host filesystem under `/var/lib/droidloom` at runtime | Upstream design: no writable disk images |
-| Droidloom's window (`droidloom-gui`, release 68) | **Not packaged** | A separate Cargo workspace whose toolkit (`denialwm/gpui`) and look (`denial-apps`) are pinned by `gui/SOURCE_LOCK.json`, built by `gui/tool` from sibling git checkouts. Upstream ships it only as a pacman package and notes "a Nix package [is] still to do" (`gui/README.md`). Nothing in the host binaries or the module requires it; Droidloom works through `droidloomctl` alone |
+| Droidloom's window (`droidloom-gui`, release 68) | **Built from source** (`nix/gui-package.nix`, the separate `gui/` workspace, with `denial-apps` and `gpui` fetched at the commits `gui/SOURCE_LOCK.json` pins). Installs `droidloom-gui`, `org.droidloom.Droidloom.desktop`, and `SOURCE_LOCK.json` | Nix reproduces the sibling-checkout layout `gui/tool` builds in, from `gui/Cargo.lock` pinned git dependencies; no network is needed during the build |
 
 Every artifact is hash-pinned:
 
@@ -305,6 +305,7 @@ once the presenter is live.
 | `services.droidloom.enable` | `false` | Enable the runtime, units, and configuration |
 | `services.droidloom.package` | `pkgs.droidloom` | Host package (from this flake's overlay, or set explicitly) |
 | `services.droidloom.imagePackage` | `pkgs.droidloom-android` | Activated Android tree (base partitions + vendor partition + components) |
+| `services.droidloom.guiPackage` | `pkgs.droidloom-gui` | Droidloom's window (`droidloom-gui`) and its desktop launcher |
 | `services.droidloom.user` | — | Desktop user who owns the cell. **Must have an explicit `uid`** (NixOS assigns auto-allocated UIDs only during activation, but the cell specification embeds the UID at evaluation time) |
 | `services.droidloom.dataDir` | `/var/lib/droidloom/users/<uid>/data` | Host directory with Android's direct `data/` and `metadata/` |
 | `services.droidloom.renderNode` | `/dev/dri/renderD128` | The only DRM render node exposed to Android |
@@ -494,9 +495,12 @@ upstream `systemctl --user enable droidloom.service`.
   (there is no pacman package to install it), and the module performs the
   helper's work declaratively anyway, so `droidloomctl start` never invokes
   it.
-- `droidloom-gui` ("Droidloom's window", release 68) is not packaged here;
-  use `droidloomctl` for the same operations. Its settings are stored by
-  `droidloomd` and work regardless of which front end sets them.
+- `droidloom-gui` ("Droidloom's window", release 68) is packaged here
+  (`nix/gui-package.nix`) and installed as `services.droidloom.guiPackage`:
+  it is the same front end upstream ships, built from the `gui/` workspace
+  against the gpui and denial-apps commits `gui/SOURCE_LOCK.json` pins. As on
+  the pacman installation, its Webcams switch is hidden when braun serves the
+  cameras (not installed here, so the switch is available).
 
 ### Updating the prebuilt package pins
 
