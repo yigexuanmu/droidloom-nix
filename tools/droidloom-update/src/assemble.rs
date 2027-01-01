@@ -377,6 +377,7 @@ pub fn assemble_artifacts(
             "bin/android.hardware.graphics.composer3-service.droidloom",
         ),
         ("system/bin/installd", "bin/installd"),
+        ("system/bin/apexd", "bin/apexd"),
         ("system/framework/services.jar", "framework/services.jar"),
         (
             "system/app/DroidloomIME/DroidloomIME.apk",
@@ -391,6 +392,10 @@ pub fn assemble_artifacts(
             "systemui/SystemUI.apk",
         ),
         (
+            "system/priv-app/ContactsProvider/ContactsProvider.apk",
+            "contacts/ContactsProvider.apk",
+        ),
+        (
             "system/system_ext/bin/droidloom-wificond",
             "wifi/wificond",
         ),
@@ -398,10 +403,6 @@ pub fn assemble_artifacts(
         (
             "vendor/bin/droidloom-classpath-wrapper",
             "compat/classpath-compat/bin/droidloom-classpath-wrapper",
-        ),
-        (
-            "system/lib64/libandroid_net_connectivity_com_android_net_module_util_jni.so",
-            "compat/classpath-compat/lib64/libandroid_net_connectivity_com_android_net_module_util_jni.so",
         ),
     ] {
         copy(&product.join(src), &runtime.join(dst))?;
@@ -419,6 +420,10 @@ pub fn assemble_artifacts(
     for (name, destination) in [
         ("netbpfload", "compat/classpath-compat/bin/netbpfload"),
         (
+            "libandroid_net_connectivity_com_android_net_module_util_jni",
+            "compat/classpath-compat/lib64/libandroid_net_connectivity_com_android_net_module_util_jni.so",
+        ),
+        (
             "libnetd_updatable",
             "compat/classpath-compat/lib64/libnetd_updatable.so",
         ),
@@ -426,6 +431,12 @@ pub fn assemble_artifacts(
             "libservice-connectivity",
             "compat/classpath-compat/lib64/libservice-connectivity.so",
         ),
+        (
+            "libnet_utils_device_common_bpfjni",
+            "compat/classpath-compat/lib64/libnet_utils_device_common_bpfjni.so",
+        ),
+        ("netd.o", "compat/classpath-compat/bpf/netd.o"),
+        ("netd@funcs.o", "compat/classpath-compat/bpf/netd@funcs.o"),
     ] {
         copy(
             &work
@@ -439,6 +450,7 @@ pub fn assemble_artifacts(
         &payload.join("usr/lib/droidloom/storage/vold"),
     )?;
     for name in [
+        "libalarm_jni.so",
         "libbinder.so",
         "libmeminfo.so",
         "libinputflinger.so",
@@ -493,6 +505,10 @@ pub fn assemble_artifacts(
         ("packaging/compat/lmkd.rc", "compat/lmkd-first-pixels.rc"),
         ("packaging/compat/netd.rc", "compat/netd-mainline-bpf.rc"),
         (
+            "packaging/compat/netbpfload.rc",
+            "compat/classpath-compat/etc/netbpfload.rc",
+        ),
+        (
             "android/vintf-compat/compatibility_matrix.device.xml",
             "compat/vintf/compatibility_matrix.device.xml",
         ),
@@ -518,8 +534,9 @@ pub fn assemble_artifacts(
         &inputs.join("init.rc"),
         &runtime.join("compat/init-classpath-first-pixels.rc"),
     )?;
-    // Mounted over the base image's apps that Denial replaces or the cell
-    // cannot use (no camera): Android finds no APK there and drops them.
+    // Mounted over an app of the pinned system image, which phones keep as it
+    // is: Android finds no APK there and drops it. The image policy leaves the
+    // unused apps of the other partitions out.
     // Releases install files, so the folder holds one that is not an APK.
     write(
         &runtime.join("compat/removed-app/README"),
@@ -547,13 +564,10 @@ pub fn assemble_artifacts(
         )?;
     }
     let images = payload.join("var/lib/droidloom/images/images");
-    copy(&base.join("product.img"), &images.join("product.img"))?;
     if arm64 {
-        // Native ARM apps need neither an ISA translator nor the desktop-only
-        // system_ext projection. Keep both pinned input partitions intact.
-        for name in ["system.img", "system_ext.img"] {
-            copy(&base.join(name), &images.join(name))?;
-        }
+        // Native ARM apps need no ISA translator: the pinned system stays as
+        // it is.
+        copy(&base.join("system.img"), &images.join("system.img"))?;
     } else {
         crate::native_bridge::stage_image(
             repo,
@@ -561,9 +575,13 @@ pub fn assemble_artifacts(
             &images.join("system.img"),
             product,
         )?;
+    }
+    for partition in ["system_ext", "product"] {
+        let name = format!("{partition}.img");
         crate::image_policy::stage(
-            &base.join("system_ext.img"),
-            &images.join("system_ext.img"),
+            partition,
+            &base.join(&name),
+            &images.join(&name),
             &product.join("vendor/build.prop"),
         )?;
     }
@@ -674,7 +692,7 @@ fn configure_target(repo: &Path, payload: &Path, spec: &Value, user: &str, forwa
     write(
         &payload.join("usr/lib/environment.d/60-droidloom.conf"),
         format!(
-            "DROIDLOOM_HOST_PEER_PID=0\nDROIDLOOM_HOST_PEER_UID=1000\nDROIDLOOM_HOST_PEER_GID=1000\nDROIDLOOM_RENDER_NODE={render}\n{}",
+            "DROIDLOOM_RENDER_NODE={render}\n{}",
             forwarded.map_or_else(String::new, |pci| format!("DROIDLOOM_GPU={pci}\n"))
         ),
     )?;
@@ -786,6 +804,8 @@ fn preserve_settings(spec: &mut Value, existing: &Value, uid: u32) -> Result<()>
         "subordinate_gids",
         "shared_storage_directories",
         "share_user_folders",
+        "isolated_root",
+        "host_contacts",
     ] {
         if let Some(value) = existing.get(field) {
             spec[field] = value.clone();
@@ -799,7 +819,7 @@ mod tests {
     use super::*;
     #[test]
     fn update_keeps_personal_state_but_replaces_runtime_mappings() {
-        let existing = json!({"host_uid":1000,"data_dir":"/var/lib/droidloom/custom-data","shared_storage_directories":[{"source":"/home/test/Downloads"}],"share_user_folders":false,"android_file_overrides":["old"]});
+        let existing = json!({"host_uid":1000,"data_dir":"/var/lib/droidloom/custom-data","shared_storage_directories":[{"source":"/home/test/Downloads"}],"share_user_folders":false,"isolated_root":true,"host_contacts":true,"android_file_overrides":["old"]});
         let mut candidate = json!({"share_user_folders":true,"android_file_overrides":["new"]});
         preserve_settings(&mut candidate, &existing, 1000).unwrap();
         assert_eq!(candidate["data_dir"], existing["data_dir"]);
@@ -808,6 +828,8 @@ mod tests {
             existing["shared_storage_directories"]
         );
         assert_eq!(candidate["share_user_folders"], json!(false));
+        assert_eq!(candidate["isolated_root"], json!(true));
+        assert_eq!(candidate["host_contacts"], json!(true));
         assert_eq!(candidate["android_file_overrides"], json!(["new"]));
         assert!(preserve_settings(&mut candidate, &existing, 1001).is_err());
     }

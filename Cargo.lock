@@ -629,10 +629,12 @@ dependencies = [
  "droidloom-camera",
  "droidloom-denial-ipc",
  "droidloom-device-protocol",
+ "droidloom-host-contacts",
  "futures-lite",
  "jpeg-encoder",
  "libc",
  "serde_json",
+ "tempfile",
  "wayland-client",
  "wayland-scanner",
  "zbus",
@@ -735,6 +737,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "droidloom-host-contacts"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "droidloom-image"
 version = "0.1.0"
 dependencies = [
@@ -789,6 +798,7 @@ name = "droidloom-package-support"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "droidloom-denial-ipc",
  "droidloom-supervisor",
  "libc",
  "serde",
@@ -829,6 +839,7 @@ dependencies = [
  "droidloom-device-protocol",
  "droidloom-task-control",
  "droidloom-window-policy",
+ "flate2",
  "futures-lite",
  "hex",
  "libc",
@@ -931,6 +942,7 @@ dependencies = [
  "droidloom-denial-endpoint",
  "droidloom-denial-ipc",
  "droidloom-denial-protocol",
+ "droidloom-host-contacts",
  "droidloom-input-protocol",
  "droidloom-surface-bridge",
  "droidloom-syncobj",

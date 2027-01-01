@@ -16,9 +16,11 @@ Android explicitly requests it (`onShowInputRequested`), matching stock Android
 when a screen focuses a text field without asking for the soft keyboard. Once
 shown, moving focus synchronously to another editable field in the same task
 keeps the panel open without an inactive gap, while switching tasks or finishing
-input clears visibility. The headless method handles `hideWindow` directly:
-Android does not call `onWindowHidden` when no Android keyboard window was
-visible. A subsequent `restartInput` preserves hidden state even if
+input clears visibility. A request that arrives while the editor is not editable
+is kept, and the panel opens once the editor restarts as editable: Firefox asks
+in that order, and Android does not ask twice. The headless method handles
+`hideWindow` directly: Android does not call `onWindowHidden` when no Android
+keyboard window was visible. A subsequent `restartInput` preserves hidden state even if
 `EditorInfo.inputType` remains editable. `EditorVisibilityTest` covers these
 lifecycle transitions on the host JVM.
 
@@ -31,7 +33,7 @@ A show request for an editor without a task cannot reach the host and is logged.
 The IME authenticates system_server's setup socket, and system_server checks the
 IME's installed PackageManager UID before delegating a connected host descriptor.
 Bounded JSON records then travel directly between the IME and presenter.
-The host accepts Android system UID 1000 peers. The host socket's parent is 0700;
+The host accepts peers of Android's system user (1000). The host socket's parent is 0700;
 the supervisor exposes it only below a system-owned 0700 guest directory, allowing
 host owners other than UID 1000 without granting ordinary Android apps path access.
 Neither connection logs editor contents. Editor state contains only session,

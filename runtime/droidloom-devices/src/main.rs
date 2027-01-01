@@ -1,5 +1,5 @@
 //! The host user's broker for Android's haptics, cameras, fingerprints,
-//! location and screen brightness.
+//! location, screen brightness and contacts.
 //!
 //! Android's vibrator service sends patterns on one socket; they go to
 //! hapticd on the system bus, over one connection kept for the broker's life
@@ -15,9 +15,11 @@
 //! a fourth for the host's screen lock when an Android app wants the device
 //! credential ([`credential`]). Android's GNSS service gets dmail's
 //! positions on a fifth ([`location`]). Droidloom's SystemUI sets the
-//! host's backlight on a sixth ([`brightness`]).
+//! host's backlight on a sixth ([`brightness`]). Its contacts provider gets
+//! the user's vCards on a seventh ([`contacts`]).
 
 mod brightness;
+mod contacts;
 mod credential;
 mod fingerprint;
 mod location;
@@ -34,6 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use clap::Parser;
+use droidloom_denial_ipc::identity::{AndroidIds, aid, check_visible};
 use droidloom_denial_ipc::{IpcError, SeqPacket, SeqPacketListener};
 use droidloom_device_protocol::{Camera, Facing, MAX_RECORD, Message, Step};
 use zbus::blocking::Connection;
@@ -55,7 +58,7 @@ const MAX_CLIENTS: usize = 8;
 
 #[derive(Parser)]
 #[command(
-    about = "Host user's broker for Android's haptics, cameras, fingerprints, location and brightness"
+    about = "Host user's broker for Android's haptics, cameras, fingerprints, location, brightness and contacts"
 )]
 struct Arguments {
     /// Haptics socket, when not started by its socket unit.
@@ -76,24 +79,62 @@ struct Arguments {
     /// Brightness socket, when not started by its socket unit.
     #[arg(long)]
     brightness_socket: Option<PathBuf>,
-    /// Host-mapped UID of Android's vibrator service (system).
-    #[arg(long, default_value_t = 1000)]
-    haptics_uid: u32,
-    /// Host-mapped UID of Android's camera provider (cameraserver).
-    #[arg(long, default_value_t = 1047)]
-    camera_uid: u32,
-    /// Host-mapped UID of Droidloom's authentication service (root).
-    #[arg(long, default_value_t = 0)]
-    fingerprint_uid: u32,
-    /// UID of Droidloom's supervisor (root).
+    /// Contacts socket, when not started by its socket unit.
+    #[arg(long)]
+    contacts_socket: Option<PathBuf>,
+    /// Host UID of Android's vibrator service (system).
+    #[arg(long)]
+    haptics_uid: Option<u32>,
+    /// Host UID of Android's camera provider (cameraserver).
+    #[arg(long)]
+    camera_uid: Option<u32>,
+    /// Host UID of Droidloom's authentication service (Android's root).
+    #[arg(long)]
+    fingerprint_uid: Option<u32>,
+    /// UID of Droidloom's supervisor, the host's root.
     #[arg(long, default_value_t = 0)]
     credential_uid: u32,
-    /// Host-mapped UID of Android's GNSS service (gps).
-    #[arg(long, default_value_t = 1021)]
-    location_uid: u32,
-    /// Host-mapped UID of system_server, which hands SystemUI the brightness socket.
-    #[arg(long, default_value_t = 1000)]
-    brightness_uid: u32,
+    /// Host UID of Android's GNSS service (gps).
+    #[arg(long)]
+    location_uid: Option<u32>,
+    /// Host UID of system_server, which hands SystemUI the brightness socket.
+    #[arg(long)]
+    brightness_uid: Option<u32>,
+    /// Host UID of system_server, which hands the contacts provider its socket.
+    #[arg(long)]
+    contacts_uid: Option<u32>,
+}
+
+/// Who may connect to an endpoint.
+#[derive(Clone, Copy)]
+enum Peer {
+    Host(u32),
+    Android(u32),
+}
+
+impl Peer {
+    /// The host UID it has now.
+    fn uid(self) -> u32 {
+        match self {
+            Self::Host(uid) => uid,
+            Self::Android(user) => AndroidIds::of_cell().host(user),
+        }
+    }
+}
+
+impl Arguments {
+    fn peer(&self, endpoint: Endpoint) -> Peer {
+        let (uid, android) = match endpoint {
+            Endpoint::Haptics => (self.haptics_uid, aid::SYSTEM),
+            Endpoint::Camera => (self.camera_uid, aid::CAMERASERVER),
+            Endpoint::Fingerprint => (self.fingerprint_uid, aid::ROOT),
+            Endpoint::Credential => return Peer::Host(self.credential_uid),
+            Endpoint::Location => (self.location_uid, aid::GPS),
+            Endpoint::Brightness => (self.brightness_uid, aid::SYSTEM),
+            Endpoint::Contacts => (self.contacts_uid, aid::SYSTEM),
+        };
+        uid.map_or(Peer::Android(android), Peer::Host)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +145,7 @@ enum Endpoint {
     Credential,
     Location,
     Brightness,
+    Contacts,
 }
 
 /// The system bus, connected when first needed and again after a failure.
@@ -409,6 +451,7 @@ fn endpoint_of(path: &Path) -> Option<Endpoint> {
         "credential.sock" => Some(Endpoint::Credential),
         "location.sock" => Some(Endpoint::Location),
         "brightness.sock" => Some(Endpoint::Brightness),
+        "contacts.sock" => Some(Endpoint::Contacts),
         _ => None,
     }
 }
@@ -462,13 +505,16 @@ fn listeners(arguments: &Arguments) -> io::Result<Vec<(Endpoint, SeqPacketListen
         if let Some(path) = &arguments.brightness_socket {
             listeners.push((Endpoint::Brightness, bind(path)?));
         }
+        if let Some(path) = &arguments.contacts_socket {
+            listeners.push((Endpoint::Contacts, bind(path)?));
+        }
         return Ok(listeners);
     }
     let count: i32 = std::env::var("LISTEN_FDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .filter(|count| (1..=6).contains(count))
-        .ok_or_else(|| io::Error::other("devices needs one to six activation sockets"))?;
+        .filter(|count| (1..=7).contains(count))
+        .ok_or_else(|| io::Error::other("devices needs one to seven activation sockets"))?;
     let mut listeners = Vec::new();
     for raw in 3..3 + count {
         // SAFETY: fcntl validates the inherited descriptor before we own it.
@@ -487,41 +533,23 @@ fn listeners(arguments: &Arguments) -> io::Result<Vec<(Endpoint, SeqPacketListen
     Ok(listeners)
 }
 
-fn check_peer_uid_mapping(mapping: &str, peer_uid: u32) -> io::Result<()> {
-    for line in mapping.lines() {
-        let fields = line
-            .split_whitespace()
-            .map(str::parse::<u32>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| io::Error::other("invalid broker UID mapping"))?;
-        if fields.len() != 3 {
-            return Err(io::Error::other("invalid broker UID mapping"));
-        }
-        if peer_uid
-            .checked_sub(fields[0])
-            .is_some_and(|offset| offset < fields[2])
-        {
-            return Ok(());
-        }
-    }
-    Err(io::Error::other(format!(
-        "Android peer UID {peer_uid} is not mapped in the device broker's user namespace; \
-         remove filesystem/user namespacing from its user service"
-    )))
-}
-
 fn run(arguments: &Arguments) -> io::Result<()> {
     // SAFETY: credential query has no side effects.
     if unsafe { libc::geteuid() } == 0 {
         return Err(io::Error::other("devices must run as the host user"));
     }
-    let mapping = std::fs::read_to_string("/proc/self/uid_map")?;
-    check_peer_uid_mapping(&mapping, arguments.haptics_uid)?;
-    check_peer_uid_mapping(&mapping, arguments.camera_uid)?;
-    check_peer_uid_mapping(&mapping, arguments.fingerprint_uid)?;
-    check_peer_uid_mapping(&mapping, arguments.credential_uid)?;
-    check_peer_uid_mapping(&mapping, arguments.location_uid)?;
-    check_peer_uid_mapping(&mapping, arguments.brightness_uid)?;
+    check_visible(
+        &[
+            Endpoint::Haptics,
+            Endpoint::Camera,
+            Endpoint::Fingerprint,
+            Endpoint::Credential,
+            Endpoint::Location,
+            Endpoint::Brightness,
+            Endpoint::Contacts,
+        ]
+        .map(|endpoint| arguments.peer(endpoint).uid()),
+    )?;
     let listeners = listeners(arguments)?;
     if listeners.is_empty() {
         return Err(io::Error::other("no device socket to serve"));
@@ -536,14 +564,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
     for (endpoint, listener) in listeners {
         let (haptics, bus, clients) =
             (Arc::clone(&haptics), Arc::clone(&bus), Arc::clone(&clients));
-        let peer_uid = match endpoint {
-            Endpoint::Haptics => arguments.haptics_uid,
-            Endpoint::Camera => arguments.camera_uid,
-            Endpoint::Fingerprint => arguments.fingerprint_uid,
-            Endpoint::Credential => arguments.credential_uid,
-            Endpoint::Location => arguments.location_uid,
-            Endpoint::Brightness => arguments.brightness_uid,
-        };
+        let expected = arguments.peer(endpoint);
         accepting.push(std::thread::spawn(move || -> io::Result<()> {
             loop {
                 let socket = match listener.accept() {
@@ -553,6 +574,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
                     }
                     Err(error) => return Err(io::Error::other(error)),
                 };
+                let peer_uid = expected.uid();
                 match socket.peer_credentials() {
                     Ok(peer) if peer.uid == peer_uid => {}
                     Ok(peer) => {
@@ -579,6 +601,7 @@ fn run(arguments: &Arguments) -> io::Result<()> {
                         Endpoint::Credential => credential::serve(&socket),
                         Endpoint::Location => location::serve(&Arc::new(socket)),
                         Endpoint::Brightness => brightness::serve(&Arc::new(socket), &bus),
+                        Endpoint::Contacts => contacts::serve(&socket),
                         _ => serve(&socket, endpoint, &haptics, &bus),
                     };
                     if let Err(error) = served {
@@ -671,6 +694,10 @@ mod tests {
         assert!(matches!(
             endpoint_of(Path::new("/run/user/1000/droidloom/brightness.sock")),
             Some(Endpoint::Brightness)
+        ));
+        assert!(matches!(
+            endpoint_of(Path::new("/run/user/1000/droidloom/contacts.sock")),
+            Some(Endpoint::Contacts)
         ));
         assert!(endpoint_of(Path::new("/run/user/1000/droidloom/audio.sock")).is_none());
     }

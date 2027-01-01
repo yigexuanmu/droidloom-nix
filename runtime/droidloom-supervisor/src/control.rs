@@ -12,9 +12,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use droidloom_denial_ipc::identity::{self, AndroidIds, PeerCredentials, aid};
 use droidloom_task_control::framework as framework_wire;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -60,6 +62,8 @@ mod fprintd_relay;
 mod keymint_relay;
 #[path = "power_relay.rs"]
 mod power_relay;
+#[path = "wake_alarms.rs"]
+mod wake_alarms;
 
 #[path = "credential_prompt.rs"]
 mod credential_prompt;
@@ -615,6 +619,8 @@ struct ActiveCell {
     _fprintd_relay: Option<host_lock::Watch>,
     /// Relays KeyMint CBOR frames to the host TEE proxy when present.
     _keymint_relay: Option<host_lock::Watch>,
+    /// Arms Android's wake alarms.
+    _wake_alarms: Option<host_lock::Watch>,
     /// Gives the floors of Android's power HAL with Denial's.
     _power_relay: Option<host_lock::Watch>,
     /// Answers Android's credential prompts with the host's screen lock.
@@ -844,7 +850,12 @@ impl Daemon {
                 folder.display()
             );
         }
+        // The relays and the user's services ask for them.
+        spec.android_ids()
+            .publish()
+            .map_err(|source| io_error("publish the numbers of Android's users", source))?;
         let keymint_relay = keymint_relay::start(&spec);
+        let wake_alarms = wake_alarms::start(&spec);
         let cell = start_development_cell(spec_path, &spec, &self.config.supervisor)
             .map_err(development_error)?;
         let diagnostics = diagnostics::serve(&spec, cell.host_pid(), &self.config.socket);
@@ -858,6 +869,7 @@ impl Daemon {
             _host_lock: host_lock::start(&spec),
             _fprintd_relay: fprintd_relay::start(&spec),
             _keymint_relay: keymint_relay,
+            _wake_alarms: wake_alarms,
             _power_relay: power_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
             _diagnostics: diagnostics,
@@ -1650,7 +1662,7 @@ impl Daemon {
 
     fn google_id(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
         let active = self.require_active_cell(peer_uid, None)?;
-        let id = google_registration::id(active.ready_init(&self.progress)?)?;
+        let id = google_registration::id(&active.spec, active.ready_init(&self.progress)?)?;
         let mut response = self.success(format!("Google registration ID: {id}"));
         response.google_id = Some(id);
         Ok(response)
@@ -2084,30 +2096,9 @@ fn peer_uid(stream: &UnixStream) -> Result<u32, ControlError> {
     peer_credentials(stream).map(|credentials| credentials.uid)
 }
 
-fn peer_credentials(stream: &UnixStream) -> Result<libc::ucred, ControlError> {
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut length = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
-        .expect("ucred size fits socklen_t");
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut credentials).cast(),
-            std::ptr::from_mut(&mut length),
-        )
-    };
-    if result != 0 {
-        return Err(io_error(
-            "read lifecycle peer credentials",
-            io::Error::last_os_error(),
-        ));
-    }
-    Ok(credentials)
+fn peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, ControlError> {
+    identity::peer_credentials(stream)
+        .map_err(|source| io_error("read lifecycle peer credentials", source))
 }
 
 fn load_spec(path: &Path) -> Result<CellSpec, ControlError> {
@@ -2330,10 +2321,12 @@ fn wait_for_android_init(
         },
         |message| progress.report(message),
     )
-    .map_err(|error| match crate::host_storage::shortage(&spec.data_dir) {
-        Some(shortage) => ControlError::Invalid(format!("{shortage}.\n{error}")),
-        None => error,
-    })
+    .map_err(
+        |error| match crate::host_storage::shortage(&spec.data_dir) {
+            Some(shortage) => ControlError::Invalid(format!("{shortage}.\n{error}")),
+            None => error,
+        },
+    )
 }
 
 /// Whether the cell's owner has exited. The daemon reaps it only between
@@ -2400,24 +2393,21 @@ fn android_boot_snapshot(spec: &CellSpec) -> Result<(Option<u32>, Option<String>
     ))
 }
 
+/// The start of a command that Android's root runs in the cell of `init`, with
+/// `limits` for `timeout`. It leaves out the user namespace of a cell that has
+/// none of its own.
+fn in_cell(init: u32, limits: [&str; 2]) -> Command {
+    let mut command = droidloom_cpu_placement::command("timeout");
+    command
+        .args(limits)
+        .args(["nsenter", "--target", &init.to_string()])
+        .args(["--all", "--root", "--wd", "--env", "--"]);
+    command
+}
+
 fn android_properties(init_pid: u32) -> Result<Option<Vec<u8>>, ControlError> {
-    let pid = init_pid.to_string();
-    let output = droidloom_cpu_placement::command("timeout")
-        .args(["--kill-after=1s", "5s", "nsenter"])
-        .args([
-            "--target",
-            &pid,
-            "--mount",
-            "--uts",
-            "--ipc",
-            "--net",
-            "--pid",
-            "--cgroup",
-            "--root",
-            "--wd",
-            "--",
-            "/system/bin/getprop",
-        ])
+    let output = in_cell(init_pid, ["--kill-after=1s", "5s"])
+        .arg("/system/bin/getprop")
         .output()
         .map_err(|source| io_error("read Android readiness properties", source))?;
     Ok(output.status.success().then_some(output.stdout))
@@ -2452,7 +2442,10 @@ fn android_boot_phase(properties: &[u8], launcher: bool, task_control: bool) -> 
         Some("Android boot completed; waiting for Droidloom native framework endpoint".into())
     } else if !task_control {
         Some("Android boot completed; waiting for Droidloom task control".into())
-    } else if !matches!(property("sys.droidloom.credential"), Some("verified" | "none")) {
+    } else if !matches!(
+        property("sys.droidloom.credential"),
+        Some("verified" | "none")
+    ) {
         // Until then Android finds only the few apps that run before the unlock. "none":
         // the host user has no password, so Android has no lock and unlocked by itself.
         Some(USER_LOCKED.into())
@@ -2496,7 +2489,8 @@ fn cell_stats(host_pid: u32, init: Option<u32>, started: Instant) -> CellStats {
     let (own, own_threads) = (std::process::id(), own_threads());
     let processes = group.as_deref().map(|group| count_processes(group, own));
     let property = |file: &str, key: &str| {
-        let properties = fs::read_to_string(format!("/proc/{}/root{file}", init?)).ok()?;
+        let root = PathBuf::from(format!("/proc/{}/root", init?));
+        let properties = crate::android_files::read(&root, file).ok()?;
         properties.lines().find_map(|line| {
             line.strip_prefix(key)?
                 .strip_prefix('=')

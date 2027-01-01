@@ -33,6 +33,9 @@ licenses; applying a patch does not give Droidloom ownership of that code.
   AOSP portions carry their Apache-2.0 notice. The Rust policy/task engine, its
   narrow JNI string adapter, and original
   adapter additions are GPL-3.0-or-later.
+  `ContactsProvider.apk` is AOSP's contacts provider with its vCard and
+  android-common libraries, all under Apache-2.0, built with Droidloom's
+  GPL-3.0-or-later additions.
 - Mesa, minigbm, libdrm and other graphics dependencies retain their upstream
   licenses. Mesa's source tree includes tools under different licenses; its
   core library is MIT-licensed. Consult the individual upstream files and
@@ -71,6 +74,14 @@ retain their separate proprietary terms. LiteGapps' installer license does not
 license Google's APKs. The build records source and APK hashes, preserves signer
 identity and includes the supplied notices; it does not establish Google device
 certification. Keep the archive, APKs and images out of source control.
+
+The optional `droidloom-microg` package (mutually exclusive with
+`droidloom-gapps`) is built from official microG Services and microG Companion
+APKs pinned in `android/manifest/microg-lock.json`. microG Services and
+Companion are licensed under the Apache License, Version 2.0
+(`https://github.com/microg/GmsCore`). The build verifies their SHA-256 digests
+and microG release signing certificate, preserves the APKs unmodified, and
+pre-extracts their native libraries for the target architecture.
 
 Both pacman packages include Droidloom's LICENSE, the full GPLv3 text and this
 scope document under `/usr/share/licenses/<package>/`. The runtime package also

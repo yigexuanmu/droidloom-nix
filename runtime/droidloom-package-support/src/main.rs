@@ -1,5 +1,7 @@
 //! Package setup, and what a package manager runs around a transaction. No shell interpreter is used.
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use droidloom_denial_ipc::identity::AndroidIds;
+use droidloom_supervisor::gapps::{MICROG_DIRECTORY, PACKAGE_DIRECTORY, Variant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use droidloom_supervisor::host_gpu::{GpuChoice, Graphics, HostGpu};
@@ -26,7 +28,35 @@ const USER_UNITS: [&str; 2] = ["/usr/lib/systemd/user/droidloom.service", "/etc/
 const HELPER: &str = "/usr/lib/droidloom/droidloom-package-helper";
 const RECIPE: &str = "/usr/share/droidloom/cell-template.json";
 const VERSION: &str = "/usr/share/droidloom/package.json";
-const GAPPS: &str = "/usr/lib/droidloom/addons/gapps";
+const GAPPS: &str = PACKAGE_DIRECTORY;
+const MICROG: &str = MICROG_DIRECTORY;
+
+/// Host locations of the mutually exclusive service add-ons.
+struct Addons {
+    gapps: PathBuf,
+    microg: PathBuf,
+}
+
+impl Addons {
+    fn system() -> Self {
+        Self {
+            gapps: PathBuf::from(GAPPS),
+            microg: PathBuf::from(MICROG),
+        }
+    }
+
+    fn installed(&self) -> Result<Option<Variant>> {
+        match (self.gapps.is_dir(), self.microg.is_dir()) {
+            (true, true) => Err(
+                "both droidloom-gapps and droidloom-microg add-on directories exist; remove one package"
+                    .into(),
+            ),
+            (true, false) => Ok(Some(Variant::Gapps)),
+            (false, true) => Ok(Some(Variant::Microg)),
+            (false, false) => Ok(None),
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -46,6 +76,20 @@ enum Action {
         /// auto, amd, intel, nvidia, qualcomm, mali or a PCI address.
         choice: Option<GpuChoice>,
     },
+    /// Show or choose whether Android's root is an ordinary user of the host.
+    Isolation {
+        choice: Option<Switch>,
+        /// Print the state for a program.
+        #[arg(long, conflicts_with = "choice")]
+        json: bool,
+    },
+    /// Show or choose whether Android's contacts are the ones on the host.
+    Contacts {
+        choice: Option<Switch>,
+        /// Print the state for a program.
+        #[arg(long, conflicts_with = "choice")]
+        json: bool,
+    },
     /// Start Android over on new storage; the current storage is kept beside it.
     ResetData,
     #[command(hide = true)]
@@ -57,8 +101,8 @@ enum Action {
     Setup {
         #[arg(long)]
         uid: u32,
-        #[arg(long)]
-        gpu: Option<GpuChoice>,
+        #[command(flatten)]
+        choices: Choices,
         #[arg(long)]
         data_home: Option<PathBuf>,
         #[arg(long)]
@@ -73,6 +117,30 @@ enum Action {
     #[command(hide = true)]
     BeforeStart,
 }
+/// What setup changes; what is left out stays as it is.
+#[derive(Args, Default)]
+struct Choices {
+    #[arg(long)]
+    gpu: Option<GpuChoice>,
+    #[arg(long)]
+    isolation: Option<Switch>,
+    #[arg(long)]
+    contacts: Option<Switch>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+/// The administrator's rights were not given: pkexec's exit code, and why.
+#[derive(Debug)]
+struct NotAllowed(i32, &'static str);
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.1)
+    }
+}
+impl std::error::Error for NotAllowed {}
 #[derive(Clone, Deserialize, Serialize)]
 struct SetupState {
     uid: u32,
@@ -105,8 +173,8 @@ fn run(command: &mut Command) -> Result<()> {
 fn run_as_administrator(command: &mut Command) -> Result<()> {
     match command.status()?.code() {
         Some(0) => Ok(()),
-        Some(126) => Err("the administrator prompt was dismissed; nothing was changed".into()),
-        Some(127) => Err("administrator rights were refused, or this session has no prompt to ask for them; nothing was changed".into()),
+        Some(126) => Err(NotAllowed(126, "the administrator prompt was dismissed; nothing was changed").into()),
+        Some(127) => Err(NotAllowed(127, "administrator rights were refused, or this session has no prompt to ask for them; nothing was changed").into()),
         _ => Err("setup failed; the reason is above".into()),
     }
 }
@@ -202,10 +270,7 @@ fn graphics(sys: &Path, choice: &GpuChoice) -> Result<Graphics> {
 }
 /// What the GPU server reads: the forwarded GPU, if any.
 fn environment(graphics: &Graphics) -> String {
-    let mut text = format!(
-        "DROIDLOOM_HOST_PEER_PID=0\nDROIDLOOM_HOST_PEER_UID=1000\nDROIDLOOM_HOST_PEER_GID=1000\nDROIDLOOM_RENDER_NODE={}\n",
-        graphics.render_node
-    );
+    let mut text = format!("DROIDLOOM_RENDER_NODE={}\n", graphics.render_node);
     if let Some(pci) = graphics.forwarded() {
         text.push_str(&format!("DROIDLOOM_GPU={pci}\n"));
     }
@@ -215,19 +280,78 @@ fn environment(graphics: &Graphics) -> String {
 fn fresh_storage(data: &Path) -> bool {
     fs::read_dir(data.join("data")).map_or(true, |mut entries| entries.next().is_none())
 }
-/// Google apps start with Android's storage and can neither join nor leave it
-/// later, so on storage where Android never started the add-on's presence
-/// decides; on any other storage this is `None` and the choice stays.
-fn wanted_gapps(addon: &Path, data: &Path) -> Option<bool> {
-    fresh_storage(data).then(|| addon.is_dir())
+/// Which add-on `spec` selects, if any.
+fn configured_addon(spec: &Value) -> Option<Variant> {
+    spec.get("gapps_dir")
+        .and_then(Value::as_str)
+        .map(|dir| droidloom_supervisor::gapps::variant_of_dir(Path::new(dir)))
 }
-/// Setup has work to do before a start: storage is missing, or fresh storage
-/// would start with a different choice of Google apps than the spec holds.
-fn storage_needs_setup(spec: &Value, addon: &Path, data: &Path) -> bool {
-    droidloom_supervisor::host_storage::DIRECTORIES
+/// Service add-ons (Google apps or microG) start with Android's storage and can
+/// neither join nor switch nor leave it later: on storage where Android never
+/// started the installed add-on decides; on storage initialized with an add-on
+/// that variant stays selected; on bare AOSP storage this is `None` and the
+/// choice stays.
+fn wanted_addon(addons: &Addons, data: &Path) -> Result<Option<Option<Variant>>> {
+    if fresh_storage(data) {
+        Ok(Some(addons.installed()?))
+    } else if let Some(variant) = droidloom_supervisor::gapps::storage_variant(data) {
+        Ok(Some(Some(variant)))
+    } else {
+        Ok(None)
+    }
+}
+/// Update `spec`'s service add-on selection for `data` and return any mismatch
+/// notice for the caller to print.
+fn apply_addon(spec: &mut Value, addons: &Addons, data: &Path) -> Result<Option<String>> {
+    let installed = addons.installed()?;
+    match wanted_addon(addons, data)? {
+        Some(Some(variant)) => {
+            if configured_addon(spec) != Some(variant) {
+                spec["gapps_dir"] = json!(variant.package_directory());
+            }
+        }
+        Some(None) => {
+            if let Some(spec) = spec.as_object_mut() {
+                spec.remove("gapps_dir");
+            }
+        }
+        None => {}
+    }
+    let notice = match (configured_addon(spec), installed) {
+        (None, Some(installed)) => Some(format!(
+            "{} is installed but not active: Android already started on {} without it, and it needs new storage. To start over with {}: droidloomctl reset-data (the current storage is kept beside it)",
+            installed.label(),
+            data.display(),
+            installed.label(),
+        )),
+        (Some(configured), None) => Some(format!(
+            "{} is not installed, but Android started on {} with it and cannot start without it. Install {} again, or start over without it: droidloomctl reset-data (the current storage is kept beside it)",
+            configured.label(),
+            data.display(),
+            configured.package_name(),
+        )),
+        (Some(configured), Some(installed)) if configured != installed => Some(format!(
+            "{} is installed, but Android started on {} with {}. Switching requires new storage: run droidloomctl reset-data to start over with {} (the current storage is kept beside it), or install {} again",
+            installed.label(),
+            data.display(),
+            configured.label(),
+            installed.label(),
+            configured.package_name(),
+        )),
+        _ => None,
+    };
+    Ok(notice)
+}
+/// Setup has work to do before a start: storage is missing, or the storage
+/// wants a different service add-on than the spec holds.
+fn storage_needs_setup(spec: &Value, addons: &Addons, data: &Path) -> Result<bool> {
+    if droidloom_supervisor::host_storage::DIRECTORIES
         .iter()
         .any(|name| !data.join(name).is_dir())
-        || wanted_gapps(addon, data).is_some_and(|wanted| wanted != spec.get("gapps_dir").is_some())
+    {
+        return Ok(true);
+    }
+    Ok(wanted_addon(addons, data)?.is_some_and(|wanted| wanted != configured_addon(spec)))
 }
 fn configuration(
     mut recipe: Value,
@@ -257,6 +381,8 @@ fn configuration(
             "gapps_dir",
             "shared_storage_directories",
             "share_user_folders",
+            "isolated_root",
+            "host_contacts",
             "subordinate_uids",
             "subordinate_gids",
         ] {
@@ -322,9 +448,11 @@ fn before_start() -> Result<()> {
     let version = read_json(Path::new(VERSION))?;
     let updated =
         optional_json(Path::new(STATE))?.is_none_or(|state| state["version"] != version);
-    let storage = spec["data_dir"]
-        .as_str()
-        .is_some_and(|data| storage_needs_setup(&spec, Path::new(GAPPS), Path::new(data)));
+    let addons = Addons::system();
+    let storage = match spec["data_dir"].as_str() {
+        Some(data) => storage_needs_setup(&spec, &addons, Path::new(data))?,
+        None => false,
+    };
     if !updated
         && !storage
         && (HostGpu::list(sys)?.len() < 2
@@ -332,7 +460,7 @@ fn before_start() -> Result<()> {
     {
         return Ok(());
     }
-    setup(owner(&spec)?, None, None, None, true)
+    setup(owner(&spec)?, Choices::default(), None, None, true)
 }
 fn prepare() -> Result<()> {
     let uid = unsafe { libc::getuid() };
@@ -414,7 +542,7 @@ fn check_invoker(uid: u32) -> Result<()> {
 }
 fn setup(
     uid: u32,
-    gpu: Option<GpuChoice>,
+    choices: Choices,
     data_home: Option<PathBuf>,
     state_home: Option<PathBuf>,
     hook: bool,
@@ -434,7 +562,7 @@ fn setup(
         return Err(std::io::Error::last_os_error().into());
     }
     let previous = optional_json(Path::new(SPEC))?;
-    let choice = match gpu {
+    let choice = match choices.gpu {
         Some(choice) => choice,
         None => chosen_gpu(previous.as_ref())?,
     };
@@ -447,27 +575,21 @@ fn setup(
         &graphics,
     )?;
     let data = PathBuf::from(spec["data_dir"].as_str().unwrap());
-    let installed = Path::new(GAPPS).is_dir();
-    match (wanted_gapps(Path::new(GAPPS), &data), spec.get("gapps_dir").is_some()) {
-        (Some(true), _) => spec["gapps_dir"] = json!(GAPPS),
-        (Some(false), _) => {
-            if let Some(spec) = spec.as_object_mut() {
-                spec.remove("gapps_dir");
-            }
-        }
-        (None, false) if installed => println!(
-            "Google apps are installed but not active: Android already started on {} without them, and they need new storage. To start over with them: droidloomctl reset-data (the current storage is kept beside it)",
-            data.display()
-        ),
-        (None, true) if !installed => println!(
-            "Google apps are not installed, but Android started on {} with them and cannot start without them. Install droidloom-gapps again, or start over without them: droidloomctl reset-data (the current storage is kept beside it)",
-            data.display()
-        ),
-        (None, _) => {}
+    if let Some(notice) = apply_addon(&mut spec, &Addons::system(), &data)? {
+        println!("{notice}");
     }
     let data = data.as_path();
     root_directory(data, 0o700)?;
     droidloom_supervisor::host_storage::prepare(data)?;
+    if let Some(isolation) = choices.isolation {
+        if isolation == Switch::On {
+            droidloom_supervisor::isolated_root::check_host(data)?;
+        }
+        turn(&mut spec, ISOLATED_ROOT, isolation);
+    }
+    if let Some(contacts) = choices.contacts {
+        turn(&mut spec, HOST_CONTACTS, contacts);
+    }
     let old_state: Option<SetupState> = optional_json(Path::new(STATE))?
         .map(serde_json::from_value)
         .transpose()?;
@@ -528,6 +650,94 @@ fn gpu(choice: Option<GpuChoice>) -> Result<()> {
     println!("Restart Droidloom to use it: droidloomctl restart");
     Ok(())
 }
+/// A root of Android's own.
+const ISOLATED_ROOT: &str = "isolated_root";
+/// The host's contacts in Android.
+const HOST_CONTACTS: &str = "host_contacts";
+/// Whether the specification asks for `choice`.
+fn asks_for(spec: &Value, choice: &str) -> Switch {
+    if spec[choice] == json!(true) { Switch::On } else { Switch::Off }
+}
+fn turn(spec: &mut Value, choice: &str, switch: Switch) {
+    if let Some(spec) = spec.as_object_mut() {
+        match switch {
+            Switch::On => spec.insert(choice.into(), json!(true)),
+            Switch::Off => spec.remove(choice),
+        };
+    }
+}
+/// Whether the last Android that started had a root of its own.
+fn last_isolation() -> Switch {
+    if AndroidIds::of_cell() == AndroidIds::ISOLATED { Switch::On } else { Switch::Off }
+}
+/// Show the isolation, or set it through setup.
+fn isolation(choice: Option<Switch>, json: bool) -> Result<()> {
+    let spec = optional_json(Path::new(SPEC))?
+        .ok_or("Droidloom is not set up yet; droidloomctl start does that")?;
+    let current = asks_for(&spec, ISOLATED_ROOT);
+    let pending = current != last_isolation();
+    if json {
+        println!("{}", json!({ "isolated": current == Switch::On, "pending": pending }));
+        return Ok(());
+    }
+    let state = match current {
+        Switch::On => "Isolation is on: Android's root is an ordinary user of this device",
+        Switch::Off => "Isolation is off",
+    };
+    let Some(choice) = choice else {
+        println!("{state}{}.", if pending { ", from Android's next start" } else { "" });
+        println!("Choose with: droidloomctl isolation on|off");
+        return Ok(());
+    };
+    if choice == current {
+        println!("{state} already.");
+        return Ok(());
+    }
+    eprintln!("Administrator authentication is needed to write {SPEC}. Android's apps and data stay as they are.");
+    choose(&spec, "--isolation", choice)
+}
+/// Write a choice to the specification, through setup.
+fn choose(spec: &Value, option: &str, choice: Switch) -> Result<()> {
+    let uid = unsafe { libc::getuid() };
+    if owner(spec)? != uid {
+        return Err("Droidloom is configured for a different desktop user".into());
+    }
+    run_as_administrator(Command::new("pkexec")
+        .arg(HELPER)
+        .args(["setup", "--uid"])
+        .arg(uid.to_string())
+        .args([option, if choice == Switch::On { "on" } else { "off" }]))?;
+    println!("Restart Droidloom to use it: droidloomctl restart");
+    Ok(())
+}
+/// Show whose contacts Android has, or set it through setup.
+fn contacts(choice: Option<Switch>, json: bool) -> Result<()> {
+    let spec = optional_json(Path::new(SPEC))?
+        .ok_or("Droidloom is not set up yet; droidloomctl start does that")?;
+    let current = asks_for(&spec, HOST_CONTACTS);
+    if json {
+        println!("{}", json!({ "host_contacts": current == Switch::On }));
+        return Ok(());
+    }
+    let state = match current {
+        Switch::On => "Android apps use the contacts of this device",
+        Switch::Off => "Android has contacts of its own",
+    };
+    let Some(choice) = choice else {
+        println!("{state}.");
+        println!("Choose with: droidloomctl contacts on|off");
+        return Ok(());
+    };
+    if choice == current {
+        println!("{state} already.");
+        return Ok(());
+    }
+    if choice == Switch::On {
+        eprintln!("Android apps allowed to read contacts will see the ones of this device, except those marked private. Android's own contacts are kept, and come back with droidloomctl contacts off.");
+    }
+    eprintln!("Administrator authentication is needed to write {SPEC}.");
+    choose(&spec, "--contacts", choice)
+}
 /// Explain the reset, then do it through pkexec as the caller.
 fn reset_data() -> Result<()> {
     let uid = unsafe { libc::getuid() };
@@ -543,10 +753,19 @@ fn reset_data() -> Result<()> {
     eprintln!(
         "Droidloom stops, and Android starts over on new, empty storage. The current storage is not deleted: it is renamed beside {data}."
     );
-    if Path::new(GAPPS).is_dir() {
-        eprintln!("The new storage starts with Google apps, because droidloom-gapps is installed.");
-    } else {
-        eprintln!("The new storage starts without Google apps, because droidloom-gapps is not installed.");
+    match Addons::system().installed()? {
+        Some(variant) => {
+            eprintln!(
+                "The new storage starts with {}, because {} is installed.",
+                variant.label(),
+                variant.package_name(),
+            );
+        }
+        None => {
+            eprintln!(
+                "The new storage starts without Google apps or microG, because neither droidloom-gapps nor droidloom-microg is installed."
+            );
+        }
     }
     eprintln!("Administrator authentication is needed to move Android's storage.");
     run_as_administrator(
@@ -573,7 +792,7 @@ fn reset_storage(uid: u32) -> Result<()> {
     }
     stop_runtime(Some(&spec))?;
     let previous = droidloom_supervisor::storage_backup::set_aside(data, "before-reset")?;
-    setup(uid, None, None, None, true)?;
+    setup(uid, Choices::default(), None, None, true)?;
     match previous {
         Some(previous) => println!(
             "Android starts on new storage. The previous storage is kept at {0} and still takes its space; once nothing in it is needed, delete it with: sudo rm -r {0}",
@@ -664,7 +883,7 @@ fn owner(spec: &Value) -> Result<u32> {
 fn after_install() -> Result<()> {
     require_root()?;
     if let Some(spec) = optional_json(Path::new(SPEC))? {
-        setup(owner(&spec)?, None, None, None, true)?;
+        setup(owner(&spec)?, Choices::default(), None, None, true)?;
     }
     println!("Droidloom is installed and stopped. Run droidloomctl start as your desktop user.");
     println!(
@@ -676,14 +895,16 @@ fn execute() -> Result<()> {
     match Cli::parse().action {
         Action::Prepare => prepare(),
         Action::Gpu { choice } => gpu(choice),
+        Action::Isolation { choice, json } => isolation(choice, json),
+        Action::Contacts { choice, json } => contacts(choice, json),
         Action::ResetData => reset_data(),
         Action::ResetStorage { uid } => reset_storage(uid),
         Action::Setup {
             uid,
-            gpu,
+            choices,
             data_home,
             state_home,
-        } => setup(uid, gpu, data_home, state_home, false),
+        } => setup(uid, choices, data_home, state_home, false),
         Action::BeforeUpgrade => before(false),
         Action::BeforeRemove => before(true),
         Action::AfterInstall => after_install(),
@@ -695,7 +916,7 @@ fn main() {
     unsafe { std::env::set_var("PATH", PATH) };
     if let Err(error) = execute() {
         eprintln!("Droidloom package setup failed: {error}");
-        std::process::exit(1);
+        std::process::exit(error.downcast_ref::<NotAllowed>().map_or(1, |refused| refused.0));
     }
 }
 
@@ -729,12 +950,17 @@ mod tests {
         previous["gapps_dir"] = json!("/usr/lib/droidloom/addons/gapps");
         previous["android_file_overrides"] = json!([]);
         previous["share_user_folders"] = json!(false);
+        assert_eq!(previous.get("isolated_root"), None);
+        previous["isolated_root"] = json!(true);
+        previous["host_contacts"] = json!(true);
         let updated =
             configuration(recipe(), Some(&previous), 1234, &GpuChoice::Auto, &drm(128)).unwrap();
         assert_eq!(updated["data_dir"], previous["data_dir"]);
         assert_eq!(updated["gapps_dir"], previous["gapps_dir"]);
         // Turned off, home folders stay out of Android through updates (#178).
         assert_eq!(updated["share_user_folders"], json!(false));
+        assert_eq!(updated["isolated_root"], json!(true));
+        assert_eq!(updated["host_contacts"], json!(true));
         assert!(
             !updated["android_file_overrides"]
                 .as_array()
@@ -744,38 +970,200 @@ mod tests {
         assert!(configuration(recipe(), Some(&previous), 1000, &GpuChoice::Auto, &drm(128)).is_err());
     }
     #[test]
-    fn gapps_follow_the_addon_on_fresh_storage_only() {
+    fn addons_follow_package_on_fresh_storage_and_marker_on_migrated_storage() {
         let root = tempfile::tempdir().unwrap();
-        let (addon, data) = (root.path().join("gapps"), root.path().join("storage"));
-        assert_eq!(wanted_gapps(&addon, &data), Some(false));
-        fs::create_dir(&addon).unwrap();
-        assert_eq!(wanted_gapps(&addon, &data), Some(true));
+        let addons = Addons {
+            gapps: root.path().join("gapps"),
+            microg: root.path().join("microg"),
+        };
+        let data = root.path().join("storage");
+        assert_eq!(wanted_addon(&addons, &data).unwrap(), Some(None));
+        fs::create_dir(&addons.gapps).unwrap();
+        assert_eq!(
+            wanted_addon(&addons, &data).unwrap(),
+            Some(Some(Variant::Gapps))
+        );
         fs::create_dir_all(data.join("data")).unwrap();
-        assert_eq!(wanted_gapps(&addon, &data), Some(true));
+        assert_eq!(
+            wanted_addon(&addons, &data).unwrap(),
+            Some(Some(Variant::Gapps))
+        );
+        fs::remove_dir(&addons.gapps).unwrap();
+        fs::create_dir(&addons.microg).unwrap();
+        assert_eq!(
+            wanted_addon(&addons, &data).unwrap(),
+            Some(Some(Variant::Microg))
+        );
+        // Both add-ons at once is rejected.
+        fs::create_dir(&addons.gapps).unwrap();
+        assert!(wanted_addon(&addons, &data).is_err());
+        fs::remove_dir(&addons.microg).unwrap();
+
+        // Non-addon existing storage never enables an add-on.
         fs::create_dir(data.join("data/system")).unwrap();
-        assert_eq!(wanted_gapps(&addon, &data), None);
+        assert_eq!(wanted_addon(&addons, &data).unwrap(), None);
+        // Non-regular marker files are ignored.
+        let marker = data.join("data").join(droidloom_supervisor::gapps::STATE);
+        fs::create_dir(&marker).unwrap();
+        assert_eq!(wanted_addon(&addons, &data).unwrap(), None);
+        fs::remove_dir(&marker).unwrap();
+        let target = root.path().join("target.json");
+        fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        assert_eq!(wanted_addon(&addons, &data).unwrap(), None);
+        fs::remove_file(&marker).unwrap();
+        // Regular legacy marker file keeps GApps selected whether or not the add-on is present.
+        fs::write(&marker, "{}").unwrap();
+        assert_eq!(
+            wanted_addon(&addons, &data).unwrap(),
+            Some(Some(Variant::Gapps))
+        );
+        fs::remove_dir(&addons.gapps).unwrap();
+        assert_eq!(
+            wanted_addon(&addons, &data).unwrap(),
+            Some(Some(Variant::Gapps))
+        );
+        // Regular microG marker file keeps microG selected.
+        fs::write(
+            &marker,
+            r#"{"schema_version":1,"variant":"microg","manifest":{"size":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"signers":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            wanted_addon(&addons, &data).unwrap(),
+            Some(Some(Variant::Microg))
+        );
+        // A symlinked data/data directory is not trusted as add-on storage.
+        let linked = root.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(data.join("data"), linked.join("data")).unwrap();
+        assert_eq!(wanted_addon(&addons, &linked).unwrap(), None);
     }
     #[test]
-    fn start_sets_up_missing_storage_and_a_changed_gapps_choice() {
+    fn start_sets_up_missing_storage_and_a_changed_addon_choice() {
         let root = tempfile::tempdir().unwrap();
-        let (addon, data) = (root.path().join("gapps"), root.path().join("storage"));
-        let with = json!({"gapps_dir": GAPPS});
+        let addons = Addons {
+            gapps: root.path().join("gapps"),
+            microg: root.path().join("microg"),
+        };
+        let data = root.path().join("storage");
+        let with_gapps = json!({"gapps_dir": GAPPS});
+        let with_microg = json!({"gapps_dir": MICROG});
         let without = json!({});
         // Storage removed by hand: setup makes it again.
-        assert!(storage_needs_setup(&without, &addon, &data));
+        assert!(storage_needs_setup(&without, &addons, &data).unwrap());
         fs::create_dir_all(data.join("data")).unwrap();
         fs::create_dir_all(data.join("metadata")).unwrap();
-        assert!(!storage_needs_setup(&without, &addon, &data));
-        // Fresh storage follows the add-on both ways.
-        assert!(storage_needs_setup(&with, &addon, &data));
-        fs::create_dir(&addon).unwrap();
-        assert!(storage_needs_setup(&without, &addon, &data));
-        assert!(!storage_needs_setup(&with, &addon, &data));
-        // Once Android started, the choice stays.
+        assert!(!storage_needs_setup(&without, &addons, &data).unwrap());
+        // Fresh storage follows whichever add-on is installed.
+        assert!(storage_needs_setup(&with_gapps, &addons, &data).unwrap());
+        fs::create_dir(&addons.gapps).unwrap();
+        assert!(storage_needs_setup(&without, &addons, &data).unwrap());
+        assert!(!storage_needs_setup(&with_gapps, &addons, &data).unwrap());
+        assert!(storage_needs_setup(&with_microg, &addons, &data).unwrap());
+        fs::remove_dir(&addons.gapps).unwrap();
+        fs::create_dir(&addons.microg).unwrap();
+        assert!(storage_needs_setup(&without, &addons, &data).unwrap());
+        assert!(storage_needs_setup(&with_gapps, &addons, &data).unwrap());
+        assert!(!storage_needs_setup(&with_microg, &addons, &data).unwrap());
+        // Once Android started without an add-on, the choice stays.
         fs::create_dir(data.join("data/system")).unwrap();
-        assert!(!storage_needs_setup(&without, &addon, &data));
-        fs::remove_dir(&addon).unwrap();
-        assert!(!storage_needs_setup(&with, &addon, &data));
+        assert!(!storage_needs_setup(&without, &addons, &data).unwrap());
+        fs::remove_dir(&addons.microg).unwrap();
+        assert!(!storage_needs_setup(&with_gapps, &addons, &data).unwrap());
+        // Migrated GApps storage catches a missing gapps_dir, with or without the add-on.
+        fs::write(data.join("data").join(droidloom_supervisor::gapps::STATE), "{}").unwrap();
+        assert!(storage_needs_setup(&without, &addons, &data).unwrap());
+        assert!(!storage_needs_setup(&with_gapps, &addons, &data).unwrap());
+        fs::create_dir(&addons.gapps).unwrap();
+        assert!(storage_needs_setup(&without, &addons, &data).unwrap());
+        assert!(!storage_needs_setup(&with_gapps, &addons, &data).unwrap());
+    }
+    #[test]
+    fn apply_addon_handles_fresh_migrated_switching_and_bare_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let addons = Addons {
+            gapps: root.path().join("gapps"),
+            microg: root.path().join("microg"),
+        };
+        let data = root.path().join("storage");
+        fs::create_dir_all(data.join("data")).unwrap();
+
+        // Fresh storage follows whichever add-on is installed without warnings.
+        let mut spec = json!({});
+        assert_eq!(apply_addon(&mut spec, &addons, &data).unwrap(), None);
+        assert!(spec.get("gapps_dir").is_none());
+
+        fs::create_dir(&addons.gapps).unwrap();
+        assert_eq!(apply_addon(&mut spec, &addons, &data).unwrap(), None);
+        assert_eq!(spec["gapps_dir"], GAPPS);
+
+        fs::remove_dir(&addons.gapps).unwrap();
+        fs::create_dir(&addons.microg).unwrap();
+        assert_eq!(apply_addon(&mut spec, &addons, &data).unwrap(), None);
+        assert_eq!(spec["gapps_dir"], MICROG);
+
+        fs::remove_dir(&addons.microg).unwrap();
+        assert_eq!(apply_addon(&mut spec, &addons, &data).unwrap(), None);
+        assert!(spec.get("gapps_dir").is_none());
+
+        // Non-addon existing storage never enables microG and warns when installed.
+        fs::create_dir(data.join("data/system")).unwrap();
+        assert_eq!(apply_addon(&mut spec, &addons, &data).unwrap(), None);
+        assert!(spec.get("gapps_dir").is_none());
+
+        fs::create_dir(&addons.microg).unwrap();
+        let notice = apply_addon(&mut spec, &addons, &data).unwrap().unwrap();
+        assert!(notice.contains("microG"));
+        assert!(notice.contains("droidloomctl reset-data"));
+        assert!(spec.get("gapps_dir").is_none());
+
+        // Existing GApps storage warns clearly when switched to droidloom-microg.
+        let mut existing_gapps = json!({"gapps_dir": GAPPS});
+        let notice = apply_addon(&mut existing_gapps, &addons, &data).unwrap().unwrap();
+        assert!(notice.contains("microG"));
+        assert!(notice.contains("Google apps"));
+        assert!(notice.contains("droidloomctl reset-data"));
+        assert!(notice.contains("droidloom-gapps"));
+        assert_eq!(existing_gapps["gapps_dir"], GAPPS);
+
+        // Existing GApps spec warns when neither add-on is installed.
+        fs::remove_dir(&addons.microg).unwrap();
+        let notice = apply_addon(&mut existing_gapps, &addons, &data).unwrap().unwrap();
+        assert!(notice.contains("not installed"));
+        assert!(notice.contains("droidloom-gapps"));
+        assert!(notice.contains("droidloomctl reset-data"));
+        assert_eq!(existing_gapps["gapps_dir"], GAPPS);
+
+        // Migrated GApps storage with add-on installed enables gapps_dir cleanly.
+        fs::write(data.join("data").join(droidloom_supervisor::gapps::STATE), "{}").unwrap();
+        fs::create_dir(&addons.gapps).unwrap();
+        let mut migrated = json!({});
+        assert_eq!(apply_addon(&mut migrated, &addons, &data).unwrap(), None);
+        assert_eq!(migrated["gapps_dir"], GAPPS);
+
+        let mut null_gapps = json!({"gapps_dir": null});
+        assert_eq!(apply_addon(&mut null_gapps, &addons, &data).unwrap(), None);
+        assert_eq!(null_gapps["gapps_dir"], GAPPS);
+
+        // Migrated microG storage enables MICROG cleanly and warns if removed.
+        fs::remove_dir(&addons.gapps).unwrap();
+        fs::create_dir(&addons.microg).unwrap();
+        fs::write(
+            data.join("data").join(droidloom_supervisor::gapps::STATE),
+            r#"{"schema_version":1,"variant":"microg","manifest":{"size":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"signers":{}}"#,
+        )
+        .unwrap();
+        let mut migrated_microg = json!({});
+        assert_eq!(apply_addon(&mut migrated_microg, &addons, &data).unwrap(), None);
+        assert_eq!(migrated_microg["gapps_dir"], MICROG);
+
+        fs::remove_dir(&addons.microg).unwrap();
+        let notice = apply_addon(&mut migrated_microg, &addons, &data).unwrap().unwrap();
+        assert!(notice.contains("microG"));
+        assert!(notice.contains("droidloom-microg"));
+        assert!(notice.contains("droidloomctl reset-data"));
+        assert_eq!(migrated_microg["gapps_dir"], MICROG);
     }
     #[test]
     fn gpu_choice_reaches_the_spec_and_the_server() {
@@ -802,6 +1190,30 @@ mod tests {
         assert_eq!((&spec["graphics_backend"], &spec["gpu"]), (&json!("drm"), &json!("amd")));
         assert_eq!(chosen_gpu(Some(&spec)).unwrap(), amd);
         assert_eq!(chosen_gpu(None).unwrap(), GpuChoice::Auto);
+    }
+    #[test]
+    fn a_choice_stays_until_it_is_turned_off() {
+        for choice in [ISOLATED_ROOT, HOST_CONTACTS] {
+            let mut spec = configuration(recipe(), None, 1000, &GpuChoice::Auto, &drm(128)).unwrap();
+            assert_eq!(asks_for(&spec, choice), Switch::Off);
+            turn(&mut spec, choice, Switch::On);
+            let mut kept = configuration(recipe(), Some(&spec), 1000, &GpuChoice::Auto, &drm(128)).unwrap();
+            assert_eq!(asks_for(&kept, choice), Switch::On);
+            turn(&mut kept, choice, Switch::Off);
+            assert!(kept.get(choice).is_none());
+        }
+    }
+    #[test]
+    fn setup_takes_both_choices_or_none() {
+        for arguments in [&[][..], &["--isolation", "on", "--gpu", "amd"]] {
+            let line = ["helper", "setup", "--uid", "1000"].iter().chain(arguments);
+            let Action::Setup { choices, .. } = Cli::parse_from(line).action else {
+                panic!("not setup");
+            };
+            let given = !arguments.is_empty();
+            assert_eq!(choices.isolation, given.then_some(Switch::On));
+            assert_eq!(choices.gpu.is_some(), given);
+        }
     }
     #[test]
     fn setup_rejects_root_and_data_path_escape() {

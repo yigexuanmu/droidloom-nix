@@ -7,10 +7,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod adb;
-mod authentication;
-pub mod cgroup_delegation;
+mod android_files;
+mod apex;
 mod app_properties;
+mod authentication;
 pub mod boot_notice;
+pub mod cgroup_delegation;
 pub mod control;
 mod cpu_placement;
 pub mod development;
@@ -18,10 +20,13 @@ mod development_network;
 mod dhcp_responder;
 mod filesystem_guard;
 pub mod gapps;
+mod host_calls;
 pub mod host_gpu;
 pub mod host_storage;
 mod identity;
+pub mod isolated_root;
 pub mod linux_plan;
+mod loop_devices;
 mod package_cache;
 pub mod storage_backup;
 pub mod storage_migration;
@@ -33,6 +38,7 @@ use std::fmt::{self, Display};
 use std::path::{Component, Path, PathBuf};
 
 use droidloom_contracts::MIN_SUBORDINATE_IDS;
+use droidloom_denial_ipc::identity::AndroidIds;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -79,6 +85,17 @@ pub struct AndroidFileOverride {
     /// Normalized absolute path inside an immutable Android partition, of the
     /// same kind as `source`.
     pub target: PathBuf,
+    /// The choice it belongs to. Without that choice Android has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_with: Option<Choice>,
+}
+
+/// A choice of the user that some of Android's files depend on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    /// `CellSpec::host_contacts`.
+    HostContacts,
 }
 
 /// One package-owned directory projected read-only into Android's private
@@ -163,7 +180,10 @@ impl GraphicsBackend {
             Self::Drm | Self::KgslDmaHeap => &[],
             // The image has no Mali Vulkan driver for games' ANGLE to run on.
             Self::DrmDmaHeap => &[("debug.graphics.angle.force_enable_angle_for_games", "0")],
-            Self::Forwarding => &[("ro.hardware.vulkan", "droidloom"), ("ro.hardware.egl", "angle")],
+            Self::Forwarding => &[
+                ("ro.hardware.vulkan", "droidloom"),
+                ("ro.hardware.egl", "angle"),
+            ],
         }
     }
 
@@ -232,6 +252,13 @@ pub struct CellSpec {
     /// and Videos as Android's own folders, found at each start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_user_folders: bool,
+    /// Android's root is an ordinary user of the host, and the host does for
+    /// it what only its own root may.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_root: bool,
+    /// Android's contacts are the ones on the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_contacts: bool,
     /// Private host parent containing direct `data` and `metadata` directories.
     /// Android shares their host filesystem capacity; no writable disk images.
     pub data_dir: PathBuf,
@@ -255,6 +282,25 @@ impl CellSpec {
     /// Return the stable v1 identifier for this specification.
     pub fn id(&self) -> CellId {
         CellId::for_host_uid(self.host_uid)
+    }
+
+    /// The files put over Android's own, for what the user chose.
+    pub fn file_overrides(&self) -> impl DoubleEndedIterator<Item = &AndroidFileOverride> {
+        self.android_file_overrides
+            .iter()
+            .filter(|file| match file.only_with {
+                None => true,
+                Some(Choice::HostContacts) => self.host_contacts,
+            })
+    }
+
+    /// The numbers Android's users have on the host in this cell.
+    pub fn android_ids(&self) -> AndroidIds {
+        if self.isolated_root {
+            AndroidIds::ISOLATED
+        } else {
+            AndroidIds::HOST
+        }
     }
 
     /// The host directories Android shows in its shared storage: the explicit
@@ -768,6 +814,8 @@ mod tests {
             android_runtime_directories: Vec::new(),
             shared_storage_directories: Vec::new(),
             share_user_folders: false,
+            isolated_root: false,
+            host_contacts: false,
             data_dir: "/var/lib/droidloom/users/1000/data".into(),
             runtime_dir: "/run/droidloom/cells/u1000".into(),
             gpu: Default::default(),
@@ -800,7 +848,10 @@ mod tests {
         );
         json["graphics_backend"] = serde_json::json!("forwarding");
         let decoded: CellSpec = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(decoded.graphics_backend.auxiliary_devices(), &["/dev/dma_heap/system"]);
+        assert_eq!(
+            decoded.graphics_backend.auxiliary_devices(),
+            &["/dev/dma_heap/system"]
+        );
         json["graphics_backend"] = serde_json::json!("/dev/dri/card0");
         assert!(serde_json::from_value::<CellSpec>(json).is_err());
     }
@@ -810,14 +861,23 @@ mod tests {
         let input = "ro.product.name=droidloom\nro.hardware.egl=mesa\n";
         assert_eq!(GraphicsBackend::Drm.product_properties(input), input);
         let result = GraphicsBackend::Forwarding.product_properties(input);
-        assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n");
-        assert_eq!(GraphicsBackend::Forwarding.product_properties(&result), result);
+        assert_eq!(
+            result,
+            "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n"
+        );
+        assert_eq!(
+            GraphicsBackend::Forwarding.product_properties(&result),
+            result
+        );
     }
 
     #[test]
     fn mali_games_start_on_mesa() {
         let result = GraphicsBackend::DrmDmaHeap.product_properties("ro.product.name=droidloom\n");
-        assert_eq!(result, "ro.product.name=droidloom\ndebug.graphics.angle.force_enable_angle_for_games=0\n");
+        assert_eq!(
+            result,
+            "ro.product.name=droidloom\ndebug.graphics.angle.force_enable_angle_for_games=0\n"
+        );
     }
 
     #[test]
@@ -910,24 +970,47 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_belongs_to_a_choice_waits_for_it() {
+        let mut spec = spec();
+        spec.android_file_overrides = serde_json::from_str(
+            r#"[{"source": "/usr/lib/droidloom/a", "target": "/system/a"},
+                {"source": "/usr/lib/droidloom/b", "target": "/system/b",
+                 "only_with": "host_contacts"}]"#,
+        )
+        .unwrap();
+        let targets = |spec: &CellSpec| {
+            spec.file_overrides()
+                .map(|file| file.target.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&spec), [Path::new("/system/a")]);
+        spec.host_contacts = true;
+        assert_eq!(targets(&spec), [Path::new("/system/a"), Path::new("/system/b")]);
+    }
+
+    #[test]
     fn spec_rejects_unsafe_or_duplicate_android_file_overrides() {
         let mut invalid = spec();
         invalid.android_file_overrides = vec![
             AndroidFileOverride {
                 source: "relative/libbinder.so".into(),
                 target: "/system/lib64/libbinder.so".into(),
+                only_with: None,
             },
             AndroidFileOverride {
                 source: "/usr/lib/droidloom/android/init".into(),
                 target: "/system/bin/init".into(),
+                only_with: None,
             },
             AndroidFileOverride {
                 source: "/usr/lib/droidloom/android/libbinder-again.so".into(),
                 target: "/system/lib64/libbinder.so".into(),
+                only_with: None,
             },
             AndroidFileOverride {
                 source: "/usr/lib/droidloom/android/outside".into(),
                 target: "/data/local/tmp/outside".into(),
+                only_with: None,
             },
         ];
         let error = invalid.validate().unwrap_err();

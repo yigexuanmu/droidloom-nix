@@ -21,10 +21,13 @@ use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use droidloom_denial_ipc::SeqPacket;
+use droidloom_denial_ipc::identity::aid;
 use thiserror::Error;
 
 use crate::adb::AdbConnection;
 use crate::development_network::DevelopmentNetwork;
+use crate::loop_devices::HostLoopDevices;
 use crate::{CellSpec, SpecError};
 
 const EROFS_MAGIC_OFFSET: u64 = 1024;
@@ -32,11 +35,11 @@ const EROFS_MAGIC: [u8; 4] = 0xe0f5_e1e2_u32.to_le_bytes();
 const EXT4_MAGIC_OFFSET: u64 = 1024 + 56;
 const EXT4_MAGIC: [u8; 2] = 0xef53_u16.to_le_bytes();
 const ANDROID_SPARSE_MAGIC: [u8; 4] = 0xed26_ff3a_u32.to_le_bytes();
-const DEVELOPMENT_LOOP_DEVICES: u32 = 256;
 const ANDROID_SHARED_STORAGE_ROOT: &str = "data/media/0";
 const ANDROID_MEDIA_RW_ID: u32 = 1023;
 const MEDIA_PROVIDER_PACKAGE: &str = "com.android.providers.media.module";
 const DEVELOPMENT_SYSTEM_LOWER: &str = "system-lower";
+const GAPPS_OVERLAY_LOWER: &str = "gapps-lower";
 const BINDERFS_NAME_MAX: usize = 255;
 const BINDERFS_DEVICE_NAME_BYTES: usize = BINDERFS_NAME_MAX + 1;
 const ANDROID_DENIAL_SOCKET: &str = "dev/socket/droidloom/denial";
@@ -147,6 +150,15 @@ pub enum DevelopmentError {
 /// sparse/non-ext4 vendor images, unsupported base image formats, non-device
 /// render paths, and non-socket Denial endpoints.
 pub fn validate_development_inputs(spec: &CellSpec) -> Result<(), DevelopmentError> {
+    validate_inputs(spec).map(|_| ())
+}
+
+type ValidatedAddon = (
+    droidloom_contracts::gapps::Variant,
+    droidloom_contracts::gapps::ImageLayout,
+);
+
+fn validate_inputs(spec: &CellSpec) -> Result<Option<ValidatedAddon>, DevelopmentError> {
     spec.validate()?;
     let cpuinfo = fs::read_to_string("/proc/cpuinfo")
         .map_err(|source| io_error("read /proc/cpuinfo", source))?;
@@ -164,12 +176,21 @@ pub fn validate_development_inputs(spec: &CellSpec) -> Result<(), DevelopmentErr
         ));
     }
 
-    for name in ["system", "system_ext", "product"] {
-        let image = crate::gapps::partition_image(spec, name);
+    let addon = crate::gapps::validated_addon(spec)
+        .map_err(|error| DevelopmentError::InvalidInput(error.to_string()))?;
+    for name in droidloom_contracts::gapps::BASE_ROLES {
+        let image = spec.image_dir.join("images").join(format!("{name}.img"));
         detect_read_only_filesystem(&image)?;
     }
-    crate::gapps::validate(spec)
-        .map_err(|error| DevelopmentError::InvalidInput(error.to_string()))?;
+    if let Some((variant, layout)) = addon {
+        for name in variant.addon_roles() {
+            let image = crate::gapps::partition_image(spec, name);
+            detect_read_only_filesystem(&image)?;
+        }
+        if layout == droidloom_contracts::gapps::ImageLayout::Overlay {
+            escape_overlay_lowerdir(&spec.runtime_dir)?;
+        }
+    }
     if starts_with_magic(&spec.vendor_image, 0, &ANDROID_SPARSE_MAGIC)? {
         return Err(DevelopmentError::InvalidInput(format!(
             "{} is Android-sparse; convert it with simg2img before boot",
@@ -185,7 +206,7 @@ pub fn validate_development_inputs(spec: &CellSpec) -> Result<(), DevelopmentErr
     if let Some(android_init) = &spec.android_init {
         validate_android_init_override(android_init)?;
     }
-    for file_override in &spec.android_file_overrides {
+    for file_override in spec.file_overrides() {
         validate_android_file_override_source(&file_override.source)?;
     }
     for directory in &spec.android_runtime_directories {
@@ -213,7 +234,7 @@ pub fn validate_development_inputs(spec: &CellSpec) -> Result<(), DevelopmentErr
             spec.denial_socket.display()
         )));
     }
-    Ok(())
+    Ok(addon)
 }
 
 fn validate_android_init_override(path: &Path) -> Result<(), DevelopmentError> {
@@ -298,7 +319,8 @@ fn validate_shared_storage_directory(
 ///
 /// The namespace child replaces itself with `/init`, so Android init is PID 1
 /// inside the private PID namespace. Namespace teardown releases all mounts
-/// and loop devices even when Android exits unsuccessfully.
+/// and loop devices even when Android exits unsuccessfully; the empty devices
+/// left on the host are then removed.
 ///
 /// # Errors
 ///
@@ -307,6 +329,9 @@ fn validate_shared_storage_directory(
 pub fn run_development_cell(spec_path: &Path, spec: &CellSpec) -> Result<(), DevelopmentError> {
     let executable = std::env::current_exe()
         .map_err(|source| io_error("resolve supervisor executable", source))?;
+    spec.android_ids()
+        .publish()
+        .map_err(|source| io_error("publish the numbers of Android's users", source))?;
     let mut cell = start_development_cell(spec_path, spec, &executable)?;
     let status = cell.wait()?;
     if status.success() {
@@ -326,6 +351,7 @@ pub struct DevelopmentCell {
     child: Child,
     network: Option<DevelopmentNetwork>,
     adb: Option<AdbConnection>,
+    host_loops: HostLoopDevices,
     cleaned: bool,
 }
 
@@ -396,6 +422,7 @@ impl DevelopmentCell {
         {
             first_error = Some(error);
         }
+        self.host_loops.remove_new();
         self.cleaned = true;
         first_error.map_or(Ok(()), Err)
     }
@@ -431,6 +458,10 @@ pub fn start_development_cell(
         .map_err(|source| io_error("prepare the user's folders for Android", source))?;
     validate_development_inputs(spec)?;
     load_binder();
+    if spec.isolated_root {
+        crate::isolated_root::delegate_cgroup(spec.android_ids())
+            .map_err(|source| io_error("give Android's root its cgroup", source))?;
+    }
     crate::host_storage::open_metadata(&spec.data_dir)
         .map_err(|source| io_error("open Android metadata storage", source))?;
     prepare_host_directories(spec)?;
@@ -448,20 +479,27 @@ pub fn start_development_cell(
             None
         }
     };
+    let host_loops = HostLoopDevices::note();
     let parent_pid = unsafe { libc::getpid() };
     let mut command = droidloom_cpu_placement::command("ip");
     command
-        .args(["netns", "exec", network.namespace(), "unshare"])
+        .args(["netns", "exec", network.namespace(), "unshare", "--mount"])
+        .args(if spec.isolated_root {
+            // The rest belongs to the cell's own root: `isolated_root`.
+            &[][..]
+        } else {
+            &[
+                "--pid",
+                // Host-side setup helpers also need /proc to describe this PID
+                // namespace (not only the procfs later exposed inside Android).
+                "--mount-proc",
+                "--ipc",
+                "--uts",
+                "--fork",
+                "--kill-child=KILL",
+            ]
+        })
         .args([
-            OsStr::new("--mount"),
-            OsStr::new("--pid"),
-            // Host-side setup helpers also need /proc to describe this PID
-            // namespace (not only the procfs later exposed inside Android).
-            OsStr::new("--mount-proc"),
-            OsStr::new("--ipc"),
-            OsStr::new("--uts"),
-            OsStr::new("--fork"),
-            OsStr::new("--kill-child=KILL"),
             OsStr::new("--propagation=private"),
             entry_executable.as_os_str(),
             OsStr::new("development-enter"),
@@ -504,6 +542,7 @@ pub fn start_development_cell(
                 child,
                 network: Some(network),
                 adb,
+                host_loops,
                 cleaned: false,
             })
         }
@@ -617,13 +656,17 @@ fn start_idmap_namespace(
     let Some(first) = shared.first() else {
         return Ok(None);
     };
-    let uid_map = format!("{} {android_uid} 1\n", spec.host_uid);
+    let ids = spec.android_ids();
+    let owner = ids.host(android_uid);
+    let uid_map = format!("{} {owner} 1\n", spec.host_uid);
     // Linux checks the creator's fsuid AND fsgid before applying setgid
     // inheritance. MediaProvider's primary GID must therefore be mapped too;
     // the collection's setgid bit still gives files the normal host group.
     let gid_map = format!(
-        "{} {ANDROID_MEDIA_RW_ID} 1\n{} {android_uid} 1\n",
-        first.host_gid, spec.subordinate_gids.start
+        "{} {} 1\n{} {owner} 1\n",
+        first.host_gid,
+        ids.host(ANDROID_MEDIA_RW_ID),
+        spec.subordinate_gids.start
     );
     let parent_pid = unsafe { libc::getpid() };
     let mut command = droidloom_cpu_placement::command("sleep");
@@ -649,7 +692,10 @@ fn start_idmap_namespace(
     for (name, map) in [("uid_map", uid_map), ("gid_map", gid_map)] {
         if let Err(source) = fs::write(proc.join(name), map) {
             stop_idmap_namespace(&mut child)?;
-            return Err(io_error("map the shared folders' owner to Android's", source));
+            return Err(io_error(
+                "map the shared folders' owner to Android's",
+                source,
+            ));
         }
     }
     Ok(Some(child))
@@ -701,6 +747,10 @@ fn cleanup_runtime_directory(spec: &CellSpec) -> Result<(), DevelopmentError> {
         (
             spec.runtime_dir.with_extension("keymint.sock"),
             "remove host keymint relay socket",
+        ),
+        (
+            spec.runtime_dir.with_extension("alarm.sock"),
+            "remove host wake alarm socket",
         ),
     ] {
         match fs::remove_file(path) {
@@ -759,6 +809,23 @@ fn cleanup_runtime_directory(spec: &CellSpec) -> Result<(), DevelopmentError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(source) => return Err(io_error("remove private Android sysctl directory", source)),
     }
+    let gapps_lower = spec.runtime_dir.join(GAPPS_OVERLAY_LOWER);
+    for role in droidloom_contracts::gapps::ADDON_ROLES {
+        for layer in ["base", "addon"] {
+            match fs::remove_dir(gapps_lower.join(format!("{role}-{layer}"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(io_error("remove GApps overlay lower directory", source));
+                }
+            }
+        }
+    }
+    match fs::remove_dir(&gapps_lower) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(io_error("remove GApps overlay lower directory", source)),
+    }
     for (directory, context) in [
         ("root", "remove development runtime root"),
         (
@@ -790,29 +857,61 @@ fn cleanup_runtime_directory(spec: &CellSpec) -> Result<(), DevelopmentError> {
 /// Returns when a required mount/device operation or final `chroot` exec
 /// fails. Successful execution never returns.
 pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
-    validate_development_inputs(spec)?;
-    make_mounts_private()?;
+    let addon = validate_inputs(spec)?;
     let root = spec.runtime_dir.join("root");
+    if spec.isolated_root {
+        let error = crate::isolated_root::run(
+            |outside| {
+                build_cell(spec, &root, addon).map_err(io::Error::other)?;
+                fs::create_dir(root.join(OLD_ROOT))?;
+                outside.give_owners(&root)?;
+                pivot_into_cell_root(&root).map_err(io::Error::other)?;
+                outside.finish(&crate::host_calls::start(spec.android_ids())?)
+            },
+            |inside| {
+                Err(io::Error::other(exec_android_init(
+                    spec,
+                    Some(inside.settle()?),
+                )))
+            },
+        );
+        return Err(io_error("start the cell with a root of its own", error));
+    }
+    build_cell(spec, &root, addon)?;
+
+    // The reusable base is a system-as-root image, but Droidloom has already
+    // supplied the mounts that Android first-stage init normally constructs.
+    // Entering first stage here would try to mount /dev, /proc, /sys and the
+    // partitions a second time, which Android treats as fatal.
+    arm_android_init_parent_death()?;
+    fs::create_dir(root.join(OLD_ROOT))
+        .map_err(|source| io_error("create old-root pivot directory", source))?;
+    pivot_into_cell_root(&root)?;
+    Err(exec_android_init(spec, None))
+}
+
+/// Mounts Android's root file system at `root`, with all it finds there.
+fn build_cell(
+    spec: &CellSpec,
+    root: &Path,
+    addon: Option<ValidatedAddon>,
+) -> Result<(), DevelopmentError> {
+    make_mounts_private()?;
     let system_lower = spec.runtime_dir.join(DEVELOPMENT_SYSTEM_LOWER);
     mount_read_only_image(&spec.image_dir.join("images/system.img"), &system_lower)?;
-    mount_synthetic_system_root(&system_lower, &root)?;
-    mount_read_only_image(
-        &crate::gapps::partition_image(spec, "system_ext"),
-        &root.join("system_ext"),
-    )?;
-    mount_read_only_image(
-        &crate::gapps::partition_image(spec, "product"),
-        &root.join("product"),
-    )?;
+    mount_synthetic_system_root(&system_lower, root)?;
+    mount_android_partition(spec, root, "system_ext", addon)?;
+    mount_android_partition(spec, root, "product", addon)?;
     mount_image("ext4", &spec.vendor_image, &root.join("vendor"), true)?;
+    crate::apex::mount_modules(root)
+        .map_err(|source| io_error("mount Android's system modules", source))?;
 
     // Android init and its services require SELinux context operations even
     // though the shared host kernel deliberately has no Android policy. Keep
     // the development-only bridge at a system-visible preload point until the
     // base image owns a dedicated system-library pathname for it.
     let packaged_selinux_compat = spec
-        .android_file_overrides
-        .iter()
+        .file_overrides()
         .find(|file_override| file_override.target == Path::new(ANDROID_SELINUX_COMPAT_TARGET))
         .map(|file_override| file_override.source.as_path());
     let image_selinux_compat = root.join(ANDROID_SELINUX_COMPAT_SOURCE);
@@ -832,7 +931,7 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
     } else {
         bind_mount(&init, &init, false)?;
     }
-    for file_override in &spec.android_file_overrides {
+    for file_override in spec.file_overrides() {
         let relative_target = file_override.target.strip_prefix("/").map_err(|_| {
             DevelopmentError::InvalidInput(format!(
                 "{} is not an absolute Android override target",
@@ -886,41 +985,50 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
             .map_err(|source| io_error("create Android runtime directory target", source))?;
         bind_mount_read_only_executable(&directory.source, &target)?;
     }
+    if spec.isolated_root {
+        // init reads the modules' services before any of its own mounts.
+        bind_mount_read_only_executable(
+            &root.join("droidloom/classpath-compat/etc/netbpfload.rc"),
+            &root.join("apex/com.android.tethering/etc/netbpfload.35rc"),
+        )?;
+    }
 
     mount_host_storage(&spec.data_dir.join("data"), &root.join("data"))?;
-    crate::gapps::prepare_data(spec, &root)
+    crate::gapps::prepare_data(spec, root)
         .map_err(|error| DevelopmentError::InvalidInput(error.to_string()))?;
-    crate::package_cache::invalidate_systemui_cache(&root)
-        .map_err(|source| io_error("invalidate overlaid SystemUI package cache", source))?;
+    crate::package_cache::invalidate(root)
+        .map_err(|source| io_error("invalidate the package cache of overlaid apps", source))?;
     mount_host_storage(&spec.data_dir.join("metadata"), &root.join("metadata"))?;
-    mount_proc_and_sys(spec, &root)?;
-    create_private_dev(spec, &root)?;
-    crate::authentication::prepare(spec, &root)
+    mount_proc_and_sys(spec, root)?;
+    create_private_dev(spec, root)?;
+    crate::authentication::prepare(spec, root)
         .map_err(|source| io_error("prepare Android authentication secrets", source))?;
-    mount_first_stage_runtime_filesystems(&root)?;
-    bind_boot_parameters(spec, &root)?;
-    let controllers = crate::cpu_placement::prepare(&root, spec.id().as_str())
-        .map_err(|source| io_error("prepare private Android CPU placement hierarchy", source))?;
-    bind_development_cgroups(spec, &root, &controllers)?;
+    mount_first_stage_runtime_filesystems(root)?;
+    bind_boot_parameters(spec, root)?;
+    let controllers = crate::cpu_placement::prepare(
+        root,
+        spec.id().as_str(),
+        spec.isolated_root.then(|| spec.android_ids()),
+    )
+    .map_err(|source| io_error("prepare private Android CPU placement hierarchy", source))?;
+    bind_development_cgroups(spec, root, &controllers)?;
     if let Some(policy) = &controllers.cpu_policy {
-        bind_cpu_policy(spec, &root, policy)?;
+        bind_cpu_policy(spec, root, policy)?;
     }
     let identity = crate::identity::host();
-    for (source, target) in crate::app_properties::prepare(&root, &spec.runtime_dir, &identity)
+    for (source, target) in crate::app_properties::prepare(root, &spec.runtime_dir, &identity)
         .map_err(|source| io_error("prepare Android application properties", source))?
     {
         bind_mount(&source, &target, true)?;
     }
-    bind_adb_configuration(spec, &root)?;
-    bind_product_properties(spec, &root, &identity)?;
-    bind_root_servicemanager(spec, &root)?;
+    bind_adb_configuration(spec, root)?;
+    bind_product_properties(spec, root, &identity)?;
+    bind_root_servicemanager(spec, root)
+}
 
-    // The reusable base is a system-as-root image, but Droidloom has already
-    // supplied the mounts that Android first-stage init normally constructs.
-    // Entering first stage here would try to mount /dev, /proc, /sys and the
-    // partitions a second time, which Android treats as fatal.
-    arm_android_init_parent_death()?;
-    pivot_into_cell_root(&root)?;
+/// Replaces this process with Android's init. `calls` leads to the helper of a
+/// cell with a root of its own.
+fn exec_android_init(spec: &CellSpec, calls: Option<SeqPacket>) -> DevelopmentError {
     let mut init = droidloom_cpu_placement::command("/init");
     // Do not inherit a host renderer override accidentally. The explicit
     // pairing applies to all Android children, including mapper clients.
@@ -938,8 +1046,13 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
     if spec.graphics_backend == crate::GraphicsBackend::KgslDmaHeap {
         init.env("MESA_LOADER_DRIVER_OVERRIDE", "zink");
     }
-    crate::filesystem_guard::install()
-        .map_err(|error| io_error("install shared-filesystem protection", error))?;
+    let filtered = match calls {
+        Some(calls) => crate::host_calls::install_filter(&calls),
+        None => crate::filesystem_guard::install(),
+    };
+    if let Err(error) = filtered {
+        return io_error("install Android's system call filter", error);
+    }
     let error = std::os::unix::process::CommandExt::exec(
         init.arg("second_stage")
             // Android's mount-namespace decision runs before ro.boot.*
@@ -954,7 +1067,7 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
             .env("LOOP_MOUNTPOINT", "/mnt/obb")
             .env("LD_PRELOAD", ANDROID_SELINUX_COMPAT_PRELOAD),
     );
-    Err(io_error("exec Android init", error))
+    io_error("exec Android init", error)
 }
 
 fn arm_android_init_parent_death() -> Result<(), DevelopmentError> {
@@ -974,14 +1087,16 @@ fn arm_android_init_parent_death() -> Result<(), DevelopmentError> {
     Ok(())
 }
 
+/// Where the host's root file system is for a moment, below Android's.
+const OLD_ROOT: &str = ".oldroot";
+
+/// `OLD_ROOT` must exist below `root`.
 fn pivot_into_cell_root(root: &Path) -> Result<(), DevelopmentError> {
     // chroot leaves the executable's kernel path anchored in the host mount
     // tree, which makes Android init's /proc/self/exe self-reexec escape the
     // chroot path and fail. Use a conventional, distinct put_old directory so
     // the new root remains valid when Android clones and switches between its
     // bootstrap and default APEX mount namespaces.
-    fs::create_dir(root.join(".oldroot"))
-        .map_err(|source| io_error("create old-root pivot directory", source))?;
     std::env::set_current_dir(root)
         .map_err(|source| io_error("enter Android root mount", source))?;
     let dot = CString::new(".").expect("static path has no NUL");
@@ -1070,6 +1185,77 @@ fn mount_read_only_image(image: &Path, target: &Path) -> Result<(), DevelopmentE
         target,
         true,
     )
+}
+
+fn mount_android_partition(
+    spec: &CellSpec,
+    root: &Path,
+    role: &str,
+    addon: Option<ValidatedAddon>,
+) -> Result<(), DevelopmentError> {
+    let target = root.join(role);
+    let layout = addon
+        .filter(|(variant, _)| variant.addon_roles().contains(&role))
+        .map(|(_, layout)| layout);
+    match layout {
+        None => mount_read_only_image(
+            &spec.image_dir.join("images").join(format!("{role}.img")),
+            &target,
+        ),
+        Some(droidloom_contracts::gapps::ImageLayout::Full) => {
+            mount_read_only_image(&crate::gapps::partition_image(spec, role), &target)
+        }
+        Some(droidloom_contracts::gapps::ImageLayout::Overlay) => {
+            let lower_root = spec.runtime_dir.join(GAPPS_OVERLAY_LOWER);
+            let base_lower = lower_root.join(format!("{role}-base"));
+            let addon_lower = lower_root.join(format!("{role}-addon"));
+            fs::create_dir_all(&base_lower)
+                .map_err(|source| io_error("create add-on base lower mountpoint", source))?;
+            fs::create_dir_all(&addon_lower)
+                .map_err(|source| io_error("create add-on overlay lower mountpoint", source))?;
+            mount_read_only_image(
+                &spec.image_dir.join("images").join(format!("{role}.img")),
+                &base_lower,
+            )?;
+            mount_read_only_image(&crate::gapps::partition_image(spec, role), &addon_lower)?;
+            mount_read_only_overlay(&addon_lower, &base_lower, &target)
+        }
+    }
+}
+
+fn mount_read_only_overlay(
+    upper_lower: &Path,
+    base_lower: &Path,
+    target: &Path,
+) -> Result<(), DevelopmentError> {
+    let options = format!(
+        "ro,nodev,nosuid,lowerdir={}:{}",
+        escape_overlay_lowerdir(upper_lower)?,
+        escape_overlay_lowerdir(base_lower)?,
+    );
+    mount_filesystem("overlay", target, &options)
+}
+
+fn escape_overlay_lowerdir(path: &Path) -> Result<String, DevelopmentError> {
+    let text = path.to_str().ok_or_else(|| {
+        DevelopmentError::InvalidInput(format!(
+            "overlay lower path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })?;
+    if text.contains(',') {
+        return Err(DevelopmentError::InvalidInput(format!(
+            "overlay lower path cannot contain a comma: {text}"
+        )));
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | ':') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    Ok(escaped)
 }
 
 fn mount_host_storage(source: &Path, target: &Path) -> Result<(), DevelopmentError> {
@@ -1307,21 +1493,50 @@ pub fn share_storage_into_cell(spec: &CellSpec, init: u32) -> Result<(), Develop
             "Android's /data/media/0 is not this cell's storage".into(),
         ));
     }
+    let media = spec.android_ids().host(ANDROID_MEDIA_RW_ID);
     for (directory, tree) in shared.iter().zip(&trees) {
         let target = media_root.join(&directory.android_name);
-        fs::create_dir_all(&target)
+        create_as(spec.isolated_root.then_some(media), &target)
             .map_err(|source| io_error("create shared-storage mountpoint", source))?;
-        set_mode(&target, 0o770)?;
-        set_owner(&target, ANDROID_MEDIA_RW_ID, ANDROID_MEDIA_RW_ID)?;
+        // Android has its storage by now: the folder itself, never a link's.
+        let folder = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&target)
+            .map_err(|source| io_error("open shared-storage mountpoint", source))?;
+        folder
+            .set_permissions(fs::Permissions::from_mode(0o770))
+            .and_then(|()| std::os::unix::fs::fchown(&folder, Some(media), Some(media)))
+            .map_err(|source| io_error("give Android a shared-storage mountpoint", source))?;
         attach_tree(tree, &target)?;
     }
     Ok(())
 }
 
+/// Makes a directory as user `owner`: the host's root can own nothing on
+/// storage that has Android's own numbers. Runs in a process of one thread.
+fn create_as(owner: Option<u32>, path: &Path) -> io::Result<()> {
+    let set = |user: u32| {
+        // SAFETY: both calls take scalars and change this thread alone.
+        unsafe {
+            libc::setfsgid(user);
+            libc::setfsuid(user);
+        }
+    };
+    if let Some(owner) = owner {
+        set(owner);
+    }
+    let result = fs::create_dir_all(path);
+    if owner.is_some() {
+        set(0);
+    }
+    result
+}
+
 /// `MediaProvider`'s UID from Android's package list; none before Android's
 /// first start writes the list.
 fn installed_media_provider_uid(root: &Path) -> Result<Option<u32>, DevelopmentError> {
-    match fs::read_to_string(root.join("data/system/packages.list")) {
+    match crate::android_files::read(root, "data/system/packages.list") {
         Ok(packages) => media_provider_uid(&packages).map(Some),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(io_error(
@@ -1445,7 +1660,6 @@ fn mount_proc_and_sys(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     // sweep finds nothing to abort.
     fs::create_dir_all(sys.join("fs/fuse/connections"))
         .map_err(|source| io_error("create Android fusectl mount point", source))?;
-    project_loop_sysfs(&sys)?;
     project_power_supply_sysfs(&sys)?;
     project_cpu_sysfs(&sys)?;
     let render_metadata = read_render_node_sysfs_metadata(&spec.render_node)?;
@@ -1593,40 +1807,6 @@ fn project_private_bpf_sysctls(spec: &CellSpec, root: &Path) -> Result<(), Devel
         set_mode(&source, 0o600)?;
     }
     bind_mount(&net_core_source, &root.join("proc/sys/net/core"), false)?;
-    Ok(())
-}
-
-fn project_loop_sysfs(sys: &Path) -> Result<(), DevelopmentError> {
-    // Bootstrap apexd mounts ext4 payloads through the private loop nodes in
-    // /dev, then the normal apexd process reconstructs its active-package
-    // database from /proc/mounts. That reconstruction resolves each loop's
-    // backing file through /sys/block/loopN/loop/backing_file. Without this
-    // metadata the APEX contents are mounted but Package Manager never scans
-    // embedded APKs such as PermissionController.
-    //
-    // Project only Linux's virtual block subtree. Physical devices remain
-    // absent, while the directory bind reflects loop devices allocated after
-    // the cell enters Android. Stable synthetic /sys/block links expose only
-    // the loop minors already admitted by the private /dev contract.
-    let virtual_block = sys.join("devices/virtual/block");
-    fs::create_dir_all(&virtual_block)
-        .map_err(|source| io_error("create virtual block sysfs projection", source))?;
-    bind_mount(
-        Path::new("/sys/devices/virtual/block"),
-        &virtual_block,
-        true,
-    )?;
-
-    let block = sys.join("block");
-    fs::create_dir(&block)
-        .map_err(|source| io_error("create synthetic block sysfs directory", source))?;
-    for minor in 0..DEVELOPMENT_LOOP_DEVICES {
-        symlink(
-            format!("../devices/virtual/block/loop{minor}"),
-            block.join(format!("loop{minor}")),
-        )
-        .map_err(|source| io_error("create loop-device sysfs link", source))?;
-    }
     Ok(())
 }
 
@@ -1809,45 +1989,41 @@ fn mount_tmpfs(target: &Path, options: &str) -> Result<(), DevelopmentError> {
     mount_filesystem("tmpfs", target, options)
 }
 
-// Linux reserves a power-of-two minor-number range for every loop device
-// when loop.max_part is enabled. For example loop6 is 7:48 with max_part=7;
-// 7:6 would address a partition of loop0 instead of the requested whole disk.
-fn loop_device_minor(index: u32, max_part: u32) -> Result<u32, DevelopmentError> {
-    max_part
-        .checked_add(1)
-        .and_then(u32::checked_next_power_of_two)
-        .and_then(|stride| index.checked_mul(stride))
-        .filter(|minor| *minor < (1 << 20))
-        .ok_or_else(|| {
-            DevelopmentError::InvalidInput(format!(
-                "loop device {index} with max_part={max_part} exceeds Linux minor-number range"
-            ))
-        })
-}
-
 // Uevent multicast reaches the cell even though its sysfs is synthetic.
 // Without a sealed input directory, ueventd recreates Bluetooth/USB evdev
 // nodes on hotplug and InputReader bypasses host focus (and doubles forwarded
 // keys). All physical input belongs to the host compositor; the synthetic
 // Host Keyboard and targeted injection need no device node here.
-fn mount_private_input(dev: &Path) -> Result<(), DevelopmentError> {
-    let input = dev.join("input");
-    fs::create_dir_all(&input)
-        .map_err(|source| io_error("create sealed Android input directory", source))?;
-    mount_tmpfs(
-        &input,
-        "ro,mode=0755,nosuid,nodev,noexec,size=4k,nr_inodes=1",
-    )
+//
+// The same goes for block devices: Android mounts none, and ueventd would add
+// a node for each disk or loop device the host sets up.
+fn seal_device_directories(dev: &Path) -> Result<(), DevelopmentError> {
+    for name in ["input", "block"] {
+        let directory = dev.join(name);
+        fs::create_dir_all(&directory)
+            .map_err(|source| io_error("create sealed Android device directory", source))?;
+        mount_tmpfs(
+            &directory,
+            "ro,mode=0755,nosuid,nodev,noexec,size=4k,nr_inodes=1",
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
 fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
     let dev = root.join("dev");
     mount_tmpfs(&dev, "mode=0755,nosuid")?;
-    mount_private_input(&dev)?;
-    for directory in ["pts", "binderfs", "block", "dri", "socket/droidloom"] {
+    seal_device_directories(&dev)?;
+    for directory in ["pts", "binderfs", "dri", "socket/droidloom"] {
         fs::create_dir_all(dev.join(directory))
             .map_err(|source| io_error("create private device directory", source))?;
+    }
+    if spec.isolated_root {
+        for target in crate::isolated_root::mount_points() {
+            fs::create_dir_all(root.join(target.strip_prefix("/").expect("absolute path")))
+                .map_err(|source| io_error("create a mount point of Android's root", source))?;
+        }
     }
     for (name, major, minor, mode) in [
         ("null", 1, 3, "666"),
@@ -1867,26 +2043,6 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         make_device_node(&dev.join(name), "c", major, minor, mode)?;
     }
 
-    // The pinned CI base contains ext4-payload APEX packages. apexd obtains
-    // unused loop minors through loop-control; provide only loop devices, not
-    // the host block-device tree that ueventd would otherwise recreate.
-    make_device_node(&dev.join("loop-control"), "c", 10, 237, "600")?;
-    let loop_max_part = fs::read_to_string("/sys/module/loop/parameters/max_part")
-        .map_err(|error| io_error("read host loop partition geometry", error))?
-        .trim()
-        .parse::<u32>()
-        .map_err(|error| {
-            DevelopmentError::InvalidInput(format!("invalid host loop max_part: {error}"))
-        })?;
-    for index in 0..DEVELOPMENT_LOOP_DEVICES {
-        make_device_node(
-            &dev.join("block").join(format!("loop{index}")),
-            "b",
-            7,
-            loop_device_minor(index, loop_max_part)?,
-            "600",
-        )?;
-    }
     mount_filesystem(
         "devpts",
         &dev.join("pts"),
@@ -1998,7 +2154,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     let framework_host = root.join("dev/socket/droidloom-framework-host");
     fs::create_dir_all(&framework_host)
         .map_err(|source| io_error("create framework host channel directory", source))?;
-    set_owner(&framework_host, 1000, 1000)?;
+    set_owner(&framework_host, aid::SYSTEM, aid::SYSTEM)?;
     set_mode(&framework_host, 0o700)?;
     let text_socket = spec.denial_socket.with_file_name("text-input.sock");
     if text_socket.exists() {
@@ -2018,8 +2174,8 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     // Clipboard, notifications, media players and web links go to the presenter.
     // Audio, the GPU server and the device broker (haptics, camera,
     // fingerprint, location) are separate user brokers. The audio broker's
-    // media volume and the device broker's brightness are framework-only
-    // host channels. Their systemd-owned sockets
+    // media volume and the device broker's brightness and contacts are
+    // framework-only host channels. Their systemd-owned sockets
     // survive broker restarts, preserving the inodes bind-mounted into the
     // Android cell; droidloom.service restarts with the socket units.
     for name in [
@@ -2037,7 +2193,12 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         "location",
         "volume",
         "brightness",
+        "contacts",
     ] {
+        // Android gets the host's contacts only where the user chose them.
+        if name == "contacts" && !spec.host_contacts {
+            continue;
+        }
         let socket = spec.denial_socket.with_file_name(format!("{name}.sock"));
         if socket.exists() {
             if !fs::symlink_metadata(&socket)
@@ -2061,20 +2222,23 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
             bind_mount(&socket, &target, false)?;
         }
     }
-    let keymint_socket = spec.runtime_dir.with_extension("keymint.sock");
-    if keymint_socket.exists() {
-        if !fs::symlink_metadata(&keymint_socket)
-            .map_err(|source| io_error("stat host keymint relay socket", source))?
-            .file_type()
-            .is_socket()
-        {
-            return Err(DevelopmentError::InvalidInput(
-                "keymint endpoint is not a socket".into(),
-            ));
+    // The supervisor's own sockets for this cell.
+    for name in ["keymint", "alarm"] {
+        let socket = spec.runtime_dir.with_extension(format!("{name}.sock"));
+        if socket.exists() {
+            if !fs::symlink_metadata(&socket)
+                .map_err(|source| io_error("stat supervisor socket", source))?
+                .file_type()
+                .is_socket()
+            {
+                return Err(DevelopmentError::InvalidInput(format!(
+                    "{name} endpoint is not a socket"
+                )));
+            }
+            let target = root.join("dev/socket/droidloom").join(name);
+            create_mount_target(&target)?;
+            bind_mount(&socket, &target, false)?;
         }
-        let target = root.join("dev/socket/droidloom/keymint");
-        create_mount_target(&target)?;
-        bind_mount(&keymint_socket, &target, false)?;
     }
     Ok(())
 }
@@ -2223,10 +2387,14 @@ fn expose_v4l2_codec_devices(root: &Path) {
             match make_device_node(&target, "c", major, minor, "666") {
                 Ok(()) => {
                     dec_bound = true;
-                    eprintln!("droidloom-supervisor: video-codec: exposed V4L2 decoder /dev/{name}");
+                    eprintln!(
+                        "droidloom-supervisor: video-codec: exposed V4L2 decoder /dev/{name}"
+                    );
                 }
                 Err(error) => {
-                    eprintln!("droidloom-supervisor: failed to expose V4L2 decoder {name}: {error}");
+                    eprintln!(
+                        "droidloom-supervisor: failed to expose V4L2 decoder {name}: {error}"
+                    );
                 }
             }
         }
@@ -2235,10 +2403,14 @@ fn expose_v4l2_codec_devices(root: &Path) {
             match make_device_node(&target, "c", major, minor, "666") {
                 Ok(()) => {
                     enc_bound = true;
-                    eprintln!("droidloom-supervisor: video-codec: exposed V4L2 encoder /dev/{name}");
+                    eprintln!(
+                        "droidloom-supervisor: video-codec: exposed V4L2 encoder /dev/{name}"
+                    );
                 }
                 Err(error) => {
-                    eprintln!("droidloom-supervisor: failed to expose V4L2 encoder {name}: {error}");
+                    eprintln!(
+                        "droidloom-supervisor: failed to expose V4L2 encoder {name}: {error}"
+                    );
                 }
             }
         }
@@ -2530,8 +2702,10 @@ fn make_device_node(
 const BINDER_DEVICES: [&str; 3] = ["binder", "hwbinder", "vndbinder"];
 
 fn binderfs_available() -> bool {
-    fs::read_to_string("/proc/filesystems")
-        .is_ok_and(|text| text.lines().any(|line| line.trim_start_matches("nodev").trim() == "binder"))
+    fs::read_to_string("/proc/filesystems").is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim_start_matches("nodev").trim() == "binder")
+    })
 }
 
 /// The number of a Binder device the driver made, on a kernel without binderfs
@@ -2723,8 +2897,8 @@ mod tests {
     }
 
     #[test]
-    fn physical_input_hotplug_cannot_create_nodes() {
-        const CHILD: &str = "DROIDLOOM_TEST_INPUT_ISOLATION";
+    fn device_hotplug_cannot_create_nodes() {
+        const CHILD: &str = "DROIDLOOM_TEST_DEVICE_ISOLATION";
         if std::env::var_os(CHILD).is_none() {
             assert!(
                 std::process::Command::new("unshare")
@@ -2732,7 +2906,7 @@ mod tests {
                     .arg(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
-                        "development::tests::physical_input_hotplug_cannot_create_nodes"
+                        "development::tests::device_hotplug_cannot_create_nodes"
                     ])
                     .env(CHILD, "1")
                     .status()
@@ -2742,49 +2916,39 @@ mod tests {
             return;
         }
         let dev = tempfile::tempdir().unwrap();
-        mount_private_input(dev.path()).unwrap();
-        let input = dev.path().join("input");
-        assert_eq!(fs::read_dir(&input).unwrap().count(), 0);
-        let node =
-            std::ffi::CString::new(input.join("event0").as_os_str().as_encoded_bytes()).unwrap();
-        // Even root in this namespace cannot recreate a host input node.
-        // The temporary node is never opened; successful creation is a failure.
-        assert_eq!(
-            unsafe { libc::mknod(node.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(13, 64)) },
-            -1
-        );
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EROFS));
-        assert_eq!(
-            fs::write(input.join("ordinary-file"), b"x")
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EROFS)
-        );
+        seal_device_directories(dev.path()).unwrap();
+        for (node, kind, number) in [
+            ("input/event0", libc::S_IFCHR, libc::makedev(13, 64)),
+            ("block/loop0", libc::S_IFBLK, libc::makedev(7, 0)),
+        ] {
+            let node = dev.path().join(node);
+            let sealed = node.parent().unwrap();
+            assert_eq!(fs::read_dir(sealed).unwrap().count(), 0);
+            let name = std::ffi::CString::new(node.as_os_str().as_encoded_bytes()).unwrap();
+            // Even root in this namespace cannot recreate a host device node.
+            // The temporary node is never opened; successful creation is a failure.
+            assert_eq!(
+                unsafe { libc::mknod(name.as_ptr(), kind | 0o600, number) },
+                -1
+            );
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EROFS));
+            assert_eq!(
+                fs::write(sealed.join("ordinary-file"), b"x")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EROFS)
+            );
+        }
         fs::write(dev.path().join("other-device-state"), b"unchanged").unwrap();
-        assert!(
-            std::process::Command::new("umount")
-                .arg(&input)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-
-    #[test]
-    fn loop_device_minors_follow_host_partition_geometry() {
-        assert_eq!(loop_device_minor(0, 7).unwrap(), 0);
-        assert_eq!(loop_device_minor(6, 0).unwrap(), 6);
-        assert_eq!(loop_device_minor(6, 7).unwrap(), 48);
-        assert_eq!(loop_device_minor(6, 15).unwrap(), 96);
-        assert_eq!(loop_device_minor(255, 7).unwrap(), 2040);
-        assert_eq!(loop_device_minor(6, 5).unwrap(), 48);
-    }
-
-    #[test]
-    fn loop_device_minors_reject_overflow_and_out_of_range_devices() {
-        assert!(loop_device_minor(1, u32::MAX).is_err());
-        assert!(loop_device_minor(u32::MAX, 7).is_err());
-        assert!(loop_device_minor(1 << 17, 7).is_err());
+        for name in ["input", "block"] {
+            assert!(
+                std::process::Command::new("umount")
+                    .arg(dev.path().join(name))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
     }
 
     #[test]
@@ -2875,6 +3039,19 @@ mod tests {
             detect_read_only_filesystem(ext4.path()).unwrap(),
             ReadOnlyFilesystem::Ext4
         );
+    }
+
+    #[test]
+    fn overlay_lowerdir_escapes_colons_and_backslashes_and_rejects_commas() {
+        assert_eq!(
+            escape_overlay_lowerdir(Path::new("/run/droidloom/cells/u1000/gapps-lower")).unwrap(),
+            "/run/droidloom/cells/u1000/gapps-lower"
+        );
+        assert_eq!(
+            escape_overlay_lowerdir(Path::new(r"/run/a:b\c")).unwrap(),
+            r"/run/a\:b\\c"
+        );
+        assert!(escape_overlay_lowerdir(Path::new("/run/a,b")).is_err());
     }
 
     #[test]

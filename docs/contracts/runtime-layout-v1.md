@@ -4,19 +4,28 @@ This is the construction contract for the Rust `droidloomd`. The supervisor
 implements the fail-closed transaction, emits the complete typed Linux
 construction/reverse-teardown plan, and provides the executable Android
 cell path. `droidloomd` retains the exact namespace child handle while
-`droidloomctl` supplies idempotent lifecycle operations. Production user-ID
-mapping, cgroup limits, general seccomp sandboxing, and complete packaging hardening remain later
-work; the executable path does not claim those unfinished isolation layers.
+`droidloomctl` supplies idempotent lifecycle operations. User-ID mapping is
+there for a cell that asks for it (see "Isolated root"). Cgroup limits, general
+seccomp sandboxing, and complete packaging hardening remain later work; the
+executable path does not claim those unfinished isolation layers.
 
-## Intended production identity
-
-The mapping below is a design requirement, not an implemented preview guarantee.
+## Identity
 
 One cell exists for one logged-in host UID. Its stable ID is `u<host-uid>`.
-Android UID/GID `0..99999` maps one-to-one onto a dedicated contiguous
-subordinate host range of at least 100,000 IDs. Android root is therefore an
-unprivileged subordinate host ID, never host root or the interactive host UID.
-Ranges must not overlap another allocation or cell.
+With `isolated_root`, Android's user and group N is number 1900000000 + N on the
+host, for Android's users 0 to 99 (N below 10,000,000). Android's root is
+therefore an ordinary user of the host, never its root or the interactive user.
+65534 stays unmapped: in Android that is everyone who is not Android's. Without
+`isolated_root` Android's numbers are the host's own.
+
+Host programs take every number of an Android user from one table,
+`AndroidIds::of_cell` in `graphics/droidloom-denial-ipc/src/identity.rs`: peer
+checks, socket owners and files given to Android. `droidloomd` writes the first
+number and their count to `/run/droidloom/android-ids` before a cell starts, and
+a program that accepts connections from Android reads them for each one. Without
+the file they are Android's own. A mapped cell sees every user of the host as
+the unmapped one, so Android's services recognize `droidloomd` with
+`identity::is_host_root`, which reads the cell's own `/proc/self/uid_map`.
 
 ## Namespaces
 
@@ -34,6 +43,8 @@ scans are never lifecycle authority.
 | immutable partition file override | optional package-owned compatibility file at its original Android path | read-only, nosuid, nodev, executable mappings allowed |
 | `/vendor` | activated package artifact | read-only, nodev |
 | `/product` | activated package artifact | read-only, nodev |
+| `/apex` | private tmpfs, filled before Android starts | nosuid, nodev, noexec |
+| `/apex/<module>`, `/apex/<module>@<version>` | system module (APEX) of one of the partitions above | read-only, nodev, noatime; noexec when the module has no code |
 | `/data` | direct host `data_dir/data` directory | read-write, nodev, nosuid |
 | `/metadata` | direct host `data_dir/metadata` directory | read-write, nodev, nosuid |
 | `/data/media/0/<collection>` | explicitly configured host-user directory | read-write idmapped bind, nodev, nosuid, noexec |
@@ -41,10 +52,12 @@ scans are never lifecycle authority.
 | `/sys` | minimal read-only projection/synthetic tree | read-only, nosuid, nodev, noexec |
 | `/dev` | private tmpfs | nosuid, strict modes |
 | `/dev/input` | empty private tmpfs; host owns physical input | read-only, nosuid, nodev, noexec |
+| `/dev/block` | empty private tmpfs; Android mounts no block device | read-only, nosuid, nodev, noexec |
 | `/dev/pts` | private devpts | nosuid, noexec, newinstance |
 | `/dev/binderfs` | private binderfs | three named devices only |
 
 Host hotplug uevents can reach Android even with synthetic sysfs. The sealed
+`/dev/block` mount keeps the host's disks and loop devices out. The sealed
 `/dev/input` mount prevents ueventd from recreating physical keyboard/mouse nodes
 that would bypass Wayland focus and duplicate forwarded input. The synthetic
 Host Keyboard and targeted input protocol do not use evdev nodes. Game
@@ -88,21 +101,25 @@ This changes no native ABI, output-latency reports or presentation timestamps.
 Explicitly requested larger app buffers are preserved.
 
 An optional `gapps_dir` in the root-owned cell specification selects a derived
-`product`/`system_ext` image pair before Android init starts. `system` and `vendor`
-retain their normal sources. The add-on manifest binds all three base partitions
-and both derived outputs to exact hashes, Android SDK and native architecture.
-Its files and ancestors must be root-owned, without symlinks or group/other write
-access. Missing or mismatched selected images fail startup. Omission uses the
-base images; installing the optional package does not edit the specification.
+add-on before Android init starts: `product` and `system_ext` for
+`droidloom-gapps` (`/usr/lib/droidloom/addons/gapps`), or `product` only for
+`droidloom-microg` (`/usr/lib/droidloom/addons/microg`, leaving `system_ext`
+on the base image). `system` and `vendor` retain their normal sources. The
+add-on manifest binds all three base partitions and every derived output to
+exact hashes, Android SDK and native architecture. Its files and ancestors
+must be root-owned, without symlinks or group/other write access. Missing or
+mismatched selected images fail startup. Omission uses the base images;
+installing an optional package never switches already-initialized storage.
 Read-only Android image mounts detect raw ext4 or EROFS from the filesystem
 magic, including the selected add-on images.
 
-The first GApps activation refuses already initialized Android data. A marker
-inside the cell-owned data directory records selected packages, signers and manifest
-identity. Changing signers/selection or disabling the add-on requires fresh data
-or a suitable backup; images alone cannot roll back Google updates in `/data`.
-Manifest changes invalidate only the selected Google applications' parser cache.
-The runtime never deletes accounts or installed app updates as a side effect.
+The first GApps or microG activation refuses already initialized Android data.
+A marker inside the cell-owned data directory records the variant, selected
+packages, signers and manifest identity. Changing variants, signers/selection
+or disabling the add-on requires fresh data (`droidloomctl reset-data`) or a
+suitable backup; images alone cannot roll back updates in `/data`. Manifest
+changes invalidate only the selected add-on applications' parser cache. The
+runtime never deletes accounts or installed app updates as a side effect.
 
 The supervisor builds the complete tree before exec. Writable Android state is
 bind-mounted from root-private host directories, sharing host capacity without
@@ -111,12 +128,46 @@ shutdown/freeze/trim, quota operations, ext4 resize/tuning, ordinary superblock
 remounts and fsconfig reconfiguration. Bind remounts and per-file operations
 remain available. It covers native and compat ABIs and fails startup if it
 cannot be installed. The preview still retains capabilities needed by Android
-APEX/FUSE setup; this targeted guard is not a complete privileged-container
-sandbox. Explicit shared-storage collections remain idmapped host directories.
+FUSE setup; this targeted guard is not a complete privileged-container
+sandbox.
+
+With `isolated_root` the same filter hands a few native calls to
+`droidloom-calls`, a process the supervisor starts beside Android's init. The
+kernel grants these to the host's root only:
+
+| Call | For | Up to |
+| --- | --- | --- |
+| `sched_setscheduler` | realtime sound and display threads | Android's own highest priority, 10 |
+| `process_madvise` | moving unused apps to swap | `MADV_COLD` and `MADV_PAGEOUT` on a process of the cell |
+| `mlock`, `mlock2`, `mlockall` | keeping the files of the home screen and WebView in memory | the caller's own memory |
+| `setrlimit` | services with limits of their own | locked memory, nice, open files and realtime priority 10 |
+| `setsockopt` | listeners of the kernel's events | `SO_RCVBUFFORCE` and `SO_SNDBUFFORCE` of 16 MiB |
+
+The process makes the call where Android's root, system, sound or camera user
+asks with the capability the kernel wants for it. Any other call goes on to the
+kernel, which decides as without the filter. The process is in the cell's PID
+namespace, so it reaches no process of the host and ends with Android; it keeps
+`CAP_SETUID`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_NICE` and
+`CAP_SYS_RESOURCE`, and no files but the calls and the cell's `/proc`. On a
+kernel that cannot hand calls over, Android makes them itself.
+
+How Android loads its BPF programs is in `android/apex-compat/README.md`.
+
+Explicit shared-storage collections remain idmapped host directories.
 They map the host UID to MediaProvider's recorded app UID and the host
 GID to Android `media_rw`, and are mounted
 `nodev,nosuid,noexec`, and placed behind Android's ordinary emulated-storage
 service rather than exposed as Android system state.
+
+The supervisor mounts Android's system modules itself. It reads each
+`.apex` in the partitions, shows its payload as a read-only loop device of the
+host, and mounts that ext4 or EROFS filesystem in the cell. A module it cannot
+mount, a compressed one or a second one of the same name fails the start and is
+named in the error. The packaged init keeps this `/apex`, and the packaged
+`apexd` finds the mounts by name and version; it mounts nothing itself, so a
+module changes only with Droidloom's images. Android has no loop device, which
+also means that `StorageManager.mountObb` cannot mount an OBB container. Games
+that read their OBB files directly are not affected.
 
 The host kernel must provide FUSE. The packaged `vold` recursively binds its
 MediaProvider lower view so configured collection submounts remain visible;
@@ -308,6 +359,45 @@ level before the first window's, unless something else wrote the backlight
 meanwhile. Without a backlight the broker says so and Android's brightness
 stays inside it.
 
+## Contacts
+
+`"host_contacts": true` in `cell.json` makes the host's contacts Android's. It
+is off unless asked for; `droidloomctl contacts on|off` sets it through the
+package helper, and setup and updates keep it. An `android_file_overrides` entry
+with `"only_with": "host_contacts"` is mounted only then: the packaged
+`contacts/ContactsProvider.apk`, AOSP's contacts provider with
+`android/aosp-patches/0055-contacts-provider-from-the-host.patch` and
+`android/framework/droidloom-contacts`. Without the choice Android runs the
+provider of its image.
+
+`droidloom-devices.socket` owns `%t/droidloom/contacts.sock`. The supervisor
+binds it at `/dev/socket/droidloom-framework-host/contacts` with the choice
+only. `system_server` hands it to the contacts provider as host channel 10.
+Records are DLDEV001. The broker sends every contact Android may see when the
+provider connects, and all of them again half a second after the last change to
+the folder: `ContactsCard` with the contact's identifier (its `UID`, or its
+place in the folder without one), its vCard in `ContactsText` parts, and
+`ContactsEnd` after the last. The provider sends nothing back.
+
+The provider writes each card as a raw contact of the local account with the
+identifier as its source id and the card's hash in `sync1`, so only a changed
+card is written again. It refuses every other writer of these rows, and lets no
+other row have a source id in the local account. What Android keeps about a
+contact (starred, pinned, ringtone, voicemail) stays writable. The rows are in
+`host_contacts.db` and the photos in `files/host`, beside the untouched
+`contacts2.db` and `photos` of Android's own provider; the call log and
+voicemail are shared by both.
+
+A Google account gets no contacts: its sync adapter's writes fail, a contact an
+app saves there goes to the local account, and the provider turns the account's
+contacts sync off. The default account for new contacts is the local one.
+
+`HostContactsActivity` in the same package answers Android's intents to view,
+edit and add a contact. It sends one message on the links channel (7):
+`contact:IDENTIFIER` for a contact of the host, else a vCard of at most 16384
+bytes. The presenter writes the card to `$XDG_RUNTIME_DIR/droidloom/contact.vcf`
+and opens it through the desktop portal, with an activation token.
+
 ## Credential prompts
 
 Android never shows its own credential screen. An Android app that asks to
@@ -417,7 +507,7 @@ unlock or a fingerprint match stays with root:
 
 When the host exposes `/run/keymint/worker.sock` (`root:root`, `0600`), the
 supervisor creates a per-cell relay socket at `<runtime_dir>.keymint.sock`
-owned by KeyMint's UID (`nobody`, 9999) with mode `0600` and bind-mounts it at
+owned by KeyMint's user (Android's `nobody`, 9999) with mode `0600` and bind-mounts it at
 `/dev/socket/droidloom/keymint` before Android init starts. Each accepted
 connection relays `u32` little-endian length-prefixed `kmr-wire` CBOR frames up
 to `32768` bytes to `/run/keymint/worker.sock`. Idle connections wait between
@@ -432,13 +522,61 @@ and `ISharedSecret/default` remain on the local TA so existing Android storage
 and `droidloom-authentication-service` keep working unchanged. When the socket
 is absent, all KeyMint HALs use the local TA.
 
+## Isolated root
+
+`"isolated_root": true` in `cell.json` makes Android's root an ordinary user of
+the host ("Identity" has the numbers), and the host does for it what the kernel
+grants to its own root only. It is off unless asked for, and then Android's root
+is the host's and does all of this itself. Setup and updates keep the choice; it
+takes effect when Android next starts, and Android's data is the same either
+way. The sections that depend on it say so. `droidloomctl isolation on|off` and
+the toggle on Settings' Android page set it through the package helper, which
+first checks that the kernel and the file system of Android's data can do it.
+
+A user namespace owns every other namespace of the cell. It comes with the
+network namespace, which the host sets up from outside. The process that
+`droidloomd` starts stays root of the host and waits for two others
+(`runtime/droidloom-supervisor/src/isolated_root.rs`):
+
+- Android's init begins as root of the user namespace and process 1 of the
+  cell, and waits for the cell's files;
+- a builder, root of the host in the cell's PID namespace, assembles the mount
+  tree above as for any cell, starts `droidloom-calls`, and ends before Android
+  starts.
+
+Images and Android's storage keep Android's own numbers on the disk, and each
+mount of the cell is idmapped to those of the host. Init then takes a mount and
+a cgroup namespace of its own. What the builder mounted is locked there: Android
+cannot unmount it, make it writable or see what is under it. Init mounts what
+must belong to its own root: `/dev/__properties__`, `/sys/fs/bpf`, and
+`/dev/droidloom/bpf`, a BPF file system that delegates the program and map types
+of Android's network and no others (Linux 6.9 or newer). `droidloomd` gives
+Android's root the cgroup it is in itself, as the top of Android's hierarchy.
+
+Every file system of the cell with owners must support idmapped mounts, as ext4,
+f2fs, btrfs, xfs, erofs and tmpfs do; read-only package files are taken from any.
+Otherwise Android does not start, and the error names the file system.
+
+## Wake alarms
+
+With `isolated_root`, the host arms the timers that wake the machine, which only
+its root may. `droidloomd` binds
+`<runtime_dir>.alarm.sock`, owned by Android's system user with mode `0600`, and
+the supervisor bind-mounts it at `/dev/socket/droidloom/alarm` before Android
+init starts. Only `system_server` is served. It gets one byte with two timers,
+`CLOCK_REALTIME_ALARM` first and `CLOCK_BOOTTIME_ALARM` second, and Android's
+alarm service waits on them and reads them as it does its other timers. Each
+sequenced-packet record it sends arms one timer at an absolute time: the timer
+(`u32`), nanoseconds (`u32`) and seconds (`i64`), little-endian. There is no
+reply. A new `system_server` gets new timers, and the old ones go with the old
+process. Without the socket, Android makes and arms its own timers.
+
 ## Private audio endpoint (DLAUD001)
 
 The user `droidloom-audio.socket` unit owns `%t/droidloom/audio.sock` under a
 mode-0700 runtime directory. The supervisor may bind only that socket inode at
 `/dev/socket/droidloom/audio`. The broker runs as the host user, independently
-of rendering; it authenticates audioserver's kernel-mapped UID (1041 in the
-preview). A broker restart preserves the listener inode and replaces all stream
+of rendering; it authenticates Android's audioserver (1041). A broker restart preserves the listener inode and replaces all stream
 generations. Stopping Droidloom stops the broker and listener through `PartOf`.
 
 Each connection negotiates PCM16 little-endian, 48 kHz, one or two channels,
@@ -457,8 +595,7 @@ Dedicated memfds have immutable sizes; capture gets read-only descriptors.
 Neither ALSA devices nor the unrestricted PipeWire socket/session bus enters
 Android. Missing endpoint or denied capture uses timed silence; failure of an
 already live transport is reported to Android rather than fabricating progress.
-Production mapped identity, route/capability notifications and per-app host
-attribution remain unfinished. See [audio implementation](../audio-integration-proposal.md)
+Route/capability notifications and per-app host attribution remain unfinished. See [audio implementation](../audio-integration-proposal.md)
 and [threat model v2](../threat-model-v2.md).
 
 ## Network
@@ -589,8 +726,8 @@ Client disconnection does not tear down Android. A timed-out client's operation
 may still complete, so its error advises checking the result before retrying.
 
 The lifecycle daemon connects directly through the owned Android init's root
-to private system-owned framework sockets and authenticates UID 1000. The
-framework accepts root peers only. RPC uses a 12-byte DLFC/ABI/opcode/length
+to private system-owned framework sockets and authenticates Android's system
+user. The framework accepts the host's root only. RPC uses a 12-byte DLFC/ABI/opcode/length
 header, with 16 KiB requests and 8 MiB replies. Catalog event descriptors carry
 big-endian u64 generations; connection always emits an initial generation.
 Only the authorized cell owner receives a descriptor. Healthy subscriptions

@@ -13,6 +13,7 @@ pub const TARGETS: &[&str] = &[
     "DroidloomIME",
     "DroidloomHome",
     "DroidloomSystemUI",
+    "ContactsProvider",
     "droidloom-wificond",
     "droidloom-lmkd-compat",
     "droidloom-classpath-wrapper",
@@ -21,6 +22,8 @@ pub const TARGETS: &[&str] = &[
     "netd",
     "vold",
     "installd",
+    "apexd",
+    "libalarm_jni",
     "libbinder",
     "servicemanager",
     "libmeminfo",
@@ -48,7 +51,10 @@ pub const TARGETS: &[&str] = &[
     "mapper.minigbm",
     "libandroid_net_connectivity_com_android_net_module_util_jni",
     "libservice-connectivity",
+    "libnet_utils_device_common_bpfjni",
     "libnetd_updatable",
+    "netd.o",
+    "netd@funcs.o",
     "services",
     "vendorimage",
     "dex2oat",
@@ -85,8 +91,21 @@ pub fn apex_output(name: &str) -> Option<&'static str> {
         "libservice-connectivity" => Some(
             "soong/.intermediates/packages/modules/Connectivity/service/libservice-connectivity/android_x86_64_shared/libservice-connectivity.so",
         ),
+        "libandroid_net_connectivity_com_android_net_module_util_jni" => Some(
+            "soong/.intermediates/packages/modules/Connectivity/service/libandroid_net_connectivity_com_android_net_module_util_jni/android_x86_64_shared/libandroid_net_connectivity_com_android_net_module_util_jni.so",
+        ),
+        "libnet_utils_device_common_bpfjni" => Some(
+            "soong/.intermediates/packages/modules/Connectivity/staticlibs/native/bpfmapjni/libnet_utils_device_common_bpfjni/android_x86_64_shared/libnet_utils_device_common_bpfjni.so",
+        ),
         "libnetd_updatable" => Some(
             "soong/.intermediates/packages/modules/Connectivity/bpf/netd/libnetd_updatable/android_x86_64_shared_cfi/libnetd_updatable.so",
+        ),
+        // One of each for every processor; the kernel decides which is loaded.
+        "netd.o" => Some(
+            "soong/.intermediates/packages/modules/Connectivity/bpf/progs/netd.o/android_common/obj/packages/modules/Connectivity/bpf/progs/netd.o",
+        ),
+        "netd@funcs.o" => Some(
+            "soong/.intermediates/packages/modules/Connectivity/bpf/progs/netd@funcs.o/android_common/obj/packages/modules/Connectivity/bpf/progs/netd@funcs.o",
         ),
         _ => None,
     }
@@ -119,6 +138,14 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "build/make",
         "android/aosp-patches/0017-build-hwui-vulkan-unset.patch",
+    ),
+    (
+        "build/make",
+        "android/aosp-patches/0052-build-notices-without-soong-api.patch",
+    ),
+    (
+        "frameworks/libs/systemui",
+        "android/aosp-patches/0053-monet-without-strict-deps.patch",
     ),
     (
         "external/libdrm",
@@ -183,6 +210,14 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "packages/modules/Connectivity",
         "android/aosp-patches/0003-connectivity-offline-rcu.patch",
+    ),
+    (
+        "packages/modules/Connectivity",
+        "android/aosp-patches/0054-connectivity-bpf-kernel-7-3.patch",
+    ),
+    (
+        "packages/providers/ContactsProvider",
+        "android/aosp-patches/0055-contacts-provider-from-the-host.patch",
     ),
     (
         "system/netd",
@@ -426,6 +461,10 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
+        "android/surfaceflinger/0050-droidloom-tracked-snapshots.patch",
+    ),
+    (
+        "frameworks/native",
         "android/inputflinger/0001-application-token-targeted-injection.patch",
     ),
     (
@@ -455,6 +494,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/native",
         "android/inputflinger/0008-droidloom-side-by-side-activities.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/inputflinger/0009-droidloom-host-touchscreen.patch",
     ),
     (
         "frameworks/native",
@@ -495,6 +538,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "system/vold",
         "android/aosp-patches/0008-vold-preserve-shared-storage-submounts.patch",
+    ),
+    (
+        "system/apex",
+        "android/aosp-patches/0050-apexd-take-host-mounted-modules.patch",
     ),
     (
         "frameworks/base",
@@ -563,6 +610,14 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/base",
         "android/framework/0017-droidloom-client-windowing-mode.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0018-droidloom-host-armed-timers.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0019-droidloom-microg-signature-spoofing.patch",
     ),
 ];
 #[derive(Serialize, Deserialize)]
@@ -917,12 +972,10 @@ fn bootstrap(source: &Path, out: &Path) -> Result<()> {
             ("go.starlark.net", "external/starlark-go"),
             ("github.com/akrylysov/pogreb", "external/pogreb"),
         ] {
-            command
-                .arg("-pkg-path")
-                .arg(format!("{name}={}", source.join(path).display()));
+            command.arg("-pkg-path").arg(format!("{name}={path}"));
         }
         command
-            .arg("-trimpath")
+            .arg("-src-root")
             .arg(source)
             .arg("-o")
             .arg(out.join(binary))
@@ -973,9 +1026,14 @@ const MESA_PATCHES: &[&str] = &[
     "0024-mesa-ir3-cache-source-identity.patch",
     "0028-mesa-android-app-shader-cache.patch",
 ];
-// Applied after them and left out of the shader cache identity: they only
-// touch Mali, and Adreno games must not compile their shaders again for them.
-const PANFROST_PATCHES: &[&str] = &["0042-mesa-panfrost-g78-g710.patch"];
+// Applied after them and left out of the shader cache identity: they change no
+// shader of an Adreno (Mali models, a register Turnip sets, how much of its
+// pipeline cache HWUI gets), and games must not compile theirs again for them.
+const MESA_PATCHES_OUTSIDE_IDENTITY: &[&str] = &[
+    "0042-mesa-panfrost-g78-g710.patch",
+    "0048-mesa-freedreno-a740-sp-dbg-eco.patch",
+    "0051-mesa-hwui-pipeline-cache-size.patch",
+];
 /// `work` holds what every product shares (the source projection journal,
 /// Mesa's source and Python modules, ccache and the host Mesa tools);
 /// `inputs` holds what the product's own inputs were prepared into.
@@ -1013,14 +1071,20 @@ pub fn build_targets(
         Some(crate::native_bridge::prepare_source(repo, source)?)
     };
     for (aidl, adapter) in [
-        ("statusbar/IStatusBar.aidl", "EmptyStatusBar"),
-        ("policy/IKeyguardService.aidl", "EmptyKeyguard"),
+        (
+            "com/android/internal/statusbar/IStatusBar.aidl",
+            "EmptyStatusBar",
+        ),
+        (
+            "com/android/internal/policy/IKeyguardService.aidl",
+            "EmptyKeyguard",
+        ),
+        (
+            "android/hardware/biometrics/IBiometricSysuiEvents.aidl",
+            "EmptyBiometricEvents",
+        ),
     ] {
-        let digest = hash(
-            &source
-                .join("frameworks/base/core/java/com/android/internal")
-                .join(aidl),
-        )?;
+        let digest = hash(&source.join("frameworks/base/core/java").join(aidl))?;
         let generated = fs::read_to_string(repo.join(format!(
             "android/framework/droidloom-systemui/src/com/android/systemui/compat/{adapter}.java"
         )))?;
@@ -1053,12 +1117,18 @@ pub fn build_targets(
         "frameworks/base/media/tests",
         "art/test",
         "art/libartservice/service",
+        // Its Robolectric tests need the app test runner the sparse tree omits.
+        "packages/modules/Virtualization/android/TerminalApp/tests",
         "packages/modules/Virtualization/guest/trusty/test_vm",
         "packages/modules/Virtualization/guest/trusty/test_vm_os",
+        "packages/modules/Connectivity/Vcn/tests",
         "packages/modules/Connectivity/framework",
         "packages/modules/Connectivity/Tethering/common/TetheringLib",
         "frameworks/base/services/tests",
         "frameworks/base/services/robotests",
+        // Defines vulkan.freedreno from Android's own Mesa; the cell's comes
+        // from the pinned Mesa release in vendor/droidloom/mesa3d.
+        "external/mesa3d/src/freedreno/vulkan",
         // Vendor metadata enumerates HIDL interfaces globally. These upstream
         // test fixtures reference test-only HALs omitted from the sparse tree.
         "system/tools/hidl/test",
@@ -1097,6 +1167,7 @@ pub fn build_targets(
         "android/media",
         "android/authentication",
         "android/wifi",
+        "android/alarm",
         "android/lmkd-compat",
         "android/runtime",
         "android/native-bridge",
@@ -1138,7 +1209,7 @@ pub fn build_targets(
         &mesa.join("src/freedreno/ir3/droidloom_mesa_identity.h"),
         format!("#define DROIDLOOM_MESA_IDENTITY \"{identity}\"\n"),
     )?;
-    for name in PANFROST_PATCHES {
+    for name in MESA_PATCHES_OUTSIDE_IDENTITY {
         p.patch(
             source,
             "vendor/droidloom/mesa3d",
@@ -1248,9 +1319,9 @@ pub fn build_targets(
         .env("CCACHE_DIR", work.join("ccache"))
         .env("CCACHE_TEMPDIR", work.join("ccache-tmp"))
         .env("TARGET_PRODUCT", product)
-        .env("TARGET_RELEASE", "cp2a")
+        .env("TARGET_RELEASE", "cp4a")
         .env("TARGET_BUILD_VARIANT", "userdebug")
-        .env("JAVA_HOME", source.join("prebuilts/jdk/jdk21/linux-x86"))
+        .env("JAVA_HOME", source.join("prebuilts/jdk/jdk25/linux-x86"))
         .env("ALLOW_MISSING_DEPENDENCIES", "true")
         .env("SOONG_INCREMENTAL_ANALYSIS", "false")
         // Soong's analysis takes 13 GB when nothing stops it; about half of
@@ -1453,7 +1524,13 @@ mod tests {
         assert!(arm.contains(&"vendorimage"));
         assert!(arm.contains(&"surfaceflinger"));
         assert!(full_targets("droidloom_x86_64").contains(&"droidloom-native-bridge"));
-        for target in ["netbpfload", "libservice-connectivity", "libnetd_updatable"] {
+        for target in [
+            "netbpfload",
+            "libservice-connectivity",
+            "libandroid_net_connectivity_com_android_net_module_util_jni",
+            "libnet_utils_device_common_bpfjni",
+            "libnetd_updatable",
+        ] {
             let path = apex_output_for_product(target, "droidloom_arm64").unwrap();
             assert!(path.to_str().unwrap().contains("android_arm64_armv8-a"));
             assert!(!path.to_str().unwrap().contains("x86_64"));
@@ -1461,6 +1538,11 @@ mod tests {
                 apex_output_for_product(target, "droidloom_x86_64").unwrap(),
                 PathBuf::from(apex_output(target).unwrap())
             );
+        }
+        for target in ["netd.o", "netd@funcs.o"] {
+            let path = apex_output_for_product(target, "droidloom_arm64");
+            assert!(arm.contains(&target) && path.is_some());
+            assert_eq!(path, apex_output_for_product(target, "droidloom_x86_64"));
         }
         assert!(apex_output_for_product("netbpfload", "unknown").is_none());
     }

@@ -2,7 +2,7 @@
 //!
 //! When the host exposes `/run/keymint/worker.sock` (root-only `0600`), the
 //! supervisor binds a cell-private relay socket at `<runtime_dir>.keymint.sock`
-//! owned by KeyMint's UID (`nobody`, 9999) with mode `0600`, which
+//! owned by KeyMint's user (Android's `nobody`) with mode `0600`, which
 //! `development.rs` bind-mounts at `/dev/socket/droidloom/keymint` before
 //! Android init starts. Each accepted connection forwards length-prefixed
 //! `kmr-wire` CBOR frames to `/run/keymint/worker.sock` so `/dev/tee0` stays
@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use async_io::Async;
+use droidloom_denial_ipc::identity::{AndroidIds, aid};
 use futures_lite::future;
 
 use super::host_lock::{self, Watch};
@@ -23,8 +24,6 @@ use crate::CellSpec;
 
 /// Host-side KeyMint proxy socket (root:root, 0600).
 const HOST_SOCKET: &str = "/run/keymint/worker.sock";
-/// KeyMint HAL's user inside Android (`nobody`).
-const KEYMINT_UID: u32 = 9999;
 
 /// Per-cell relay socket placed beside `spec.runtime_dir` so `start_development_cell`
 /// still sees a fresh `spec.runtime_dir` path.
@@ -91,6 +90,26 @@ fn write_frame(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// `[MODULE_HASH_ALREADY_SET, []]`, KeyMint's refusal of a second list of
+/// Android's modules, and `[OK, [[SetAdditionalAttestationInfo, []]]]`.
+const MODULE_HASH_REFUSED: &[u8] = &[0x82, 0x38, 0x55, 0x80];
+const MODULE_HASH_ACCEPTED: &[u8] = &[0x82, 0x00, 0x81, 0x82, 0x18, 0x91, 0x80];
+
+/// Keystore names Android's modules to KeyMint once per start and aborts when
+/// it is refused. The phone's KeyMint takes one list until the phone restarts,
+/// but Android restarts without the phone: an update that changes the modules
+/// would leave it starting over for ever. Only attestations name the list, and
+/// theirs stays the first one until the phone restarts.
+fn accept_module_hash(response: Vec<u8>) -> Vec<u8> {
+    if response != MODULE_HASH_REFUSED {
+        return response;
+    }
+    eprintln!(
+        "keymint relay: the phone keeps its first list of Android's modules until it restarts"
+    );
+    MODULE_HASH_ACCEPTED.to_vec()
+}
+
 fn forward_connection(mut cell: UnixStream, host_socket: &Path) -> io::Result<()> {
     cell.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut host = UnixStream::connect(host_socket)?;
@@ -109,7 +128,7 @@ fn forward_connection(mut cell: UnixStream, host_socket: &Path) -> io::Result<()
                 "host KeyMint closed before replying",
             ));
         };
-        write_frame(&mut cell, &response)?;
+        write_frame(&mut cell, &accept_module_hash(response))?;
     }
 }
 
@@ -177,7 +196,7 @@ pub(super) fn start(spec: &CellSpec) -> Option<Watch> {
     start_with_paths(
         cell_socket_path(spec),
         PathBuf::from(HOST_SOCKET),
-        Some(KEYMINT_UID),
+        Some(AndroidIds::of_cell().host(aid::NOBODY)),
     )
 }
 
@@ -217,6 +236,17 @@ mod tests {
         host_thread.join().unwrap();
         drop(watch);
         assert!(!cell_path.exists());
+    }
+
+    #[test]
+    fn a_second_module_list_is_accepted_and_other_answers_pass() {
+        assert_eq!(
+            accept_module_hash(MODULE_HASH_REFUSED.to_vec()),
+            MODULE_HASH_ACCEPTED
+        );
+        for answer in [MODULE_HASH_ACCEPTED, &[0x82, 0x38, 0x25, 0x80], b"pong"] {
+            assert_eq!(accept_module_hash(answer.to_vec()), answer);
+        }
     }
 
     #[test]

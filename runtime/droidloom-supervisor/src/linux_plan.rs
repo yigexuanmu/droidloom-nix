@@ -526,7 +526,7 @@ fn mount_operations(spec: &CellSpec) -> Vec<LinuxOperation> {
             false,
         ));
     }
-    operations.extend(spec.android_file_overrides.iter().map(|file_override| {
+    operations.extend(spec.file_overrides().map(|file_override| {
         mount(
             MountKind::FileBind,
             Some(file_override.source.clone()),
@@ -693,6 +693,15 @@ fn private_filesystem_mounts(spec: &CellSpec) -> Vec<LinuxOperation> {
             true,
         ),
         mount(
+            MountKind::Tmpfs,
+            None,
+            Path::new("/dev/block"),
+            true,
+            true,
+            true,
+            true,
+        ),
+        mount(
             MountKind::DevPts,
             None,
             Path::new("/dev/pts"),
@@ -823,8 +832,7 @@ fn teardown_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOperati
                 .map(|directory| directory.target.clone())
                 .collect();
             targets.extend(
-                spec.android_file_overrides
-                    .iter()
+                spec.file_overrides()
                     .rev()
                     .map(|file_override| file_override.target.clone()),
             );
@@ -841,6 +849,7 @@ fn teardown_operations(spec: &CellSpec, step: LifecycleStep) -> Vec<LinuxOperati
             targets.extend(
                 [
                     "/dev/pts",
+                    "/dev/block",
                     "/dev/input",
                     "/dev",
                     "/sys",
@@ -911,6 +920,7 @@ mod tests {
             android_file_overrides: vec![crate::AndroidFileOverride {
                 source: "/usr/lib/droidloom/android/lib64/libbinder.so".into(),
                 target: "/system/lib64/libbinder.so".into(),
+                only_with: None,
             }],
             android_runtime_directories: vec![crate::AndroidRuntimeDirectory {
                 source: "/usr/lib/droidloom/android/runtime".into(),
@@ -918,6 +928,8 @@ mod tests {
             }],
             shared_storage_directories: Vec::new(),
             share_user_folders: false,
+            isolated_root: false,
+            host_contacts: false,
             data_dir: "/var/lib/droidloom/users/1000/data".into(),
             runtime_dir: "/run/droidloom/cells/u1000".into(),
             gpu: Default::default(),
@@ -949,6 +961,15 @@ mod tests {
         let encoded = serde_json::to_string(&addon).unwrap();
         assert!(encoded.contains("/usr/lib/droidloom/addons/gapps/images/system_ext.img"));
         assert!(encoded.contains("/usr/lib/droidloom/addons/gapps/images/product.img"));
+        cell.gapps_dir = Some("/usr/lib/droidloom/addons/microg".into());
+        let microg = partition_mounts(&cell);
+        assert_eq!(base[0], microg[0]);
+        assert_eq!(base[1], microg[1]);
+        assert_ne!(base[2], microg[2]);
+        assert_eq!(base[3], microg[3]);
+        let microg_encoded = serde_json::to_string(&microg).unwrap();
+        assert!(!microg_encoded.contains("/usr/lib/droidloom/addons/microg/images/system_ext.img"));
+        assert!(microg_encoded.contains("/usr/lib/droidloom/addons/microg/images/product.img"));
         cell.gapps_dir = Some("/usr/lib/droidloom/../escape".into());
         assert!(cell.validate().is_err());
     }
@@ -974,17 +995,19 @@ mod tests {
         );
         assert!(!plan.invariants.drm_card_nodes);
         assert!(!plan.invariants.physical_input_nodes);
-        assert!(
-            plan.construction
-                .iter()
-                .flat_map(|step| &step.operations)
-                .any(|op| {
-                    matches!(op, LinuxOperation::Mount {
+        for sealed in ["/dev/input", "/dev/block"] {
+            assert!(
+                plan.construction
+                    .iter()
+                    .flat_map(|step| &step.operations)
+                    .any(|op| {
+                        matches!(op, LinuxOperation::Mount {
                 kind: MountKind::Tmpfs, source: None, target,
                 read_only: true, nodev: true, nosuid: true, noexec: true,
-            } if target == Path::new("/dev/input"))
-                })
-        );
+            } if target == Path::new(sealed))
+                    })
+            );
+        }
 
         let sources: Vec<_> = plan
             .construction

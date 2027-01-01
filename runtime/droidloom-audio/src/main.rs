@@ -2,6 +2,7 @@
 //! media volume on another ([`droidloom_audio::volume`]).
 use clap::Parser;
 use droidloom_audio::{Options, serve_connection, volume::serve_volume};
+use droidloom_audio_protocol::identity::{AndroidIds, aid, check_visible};
 use droidloom_audio_protocol::{IpcError, SeqPacket, SeqPacketListener};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -19,15 +20,16 @@ struct Arguments {
     /// Delegated socket; parent must be owned by this user and mode 0700.
     #[arg(long)]
     socket: PathBuf,
-    /// Host-mapped Android audioserver UID (preview: 1041).
-    #[arg(long, default_value_t = 1041)]
-    peer_uid: u32,
+    /// Host UID to serve, Android's audioserver by default.
+    #[arg(long)]
+    peer_uid: Option<u32>,
     /// Media volume socket, when not started by its socket unit.
     #[arg(long)]
     volume_socket: Option<PathBuf>,
-    /// Host-mapped UID of system_server, which hands SystemUI the volume socket.
-    #[arg(long, default_value_t = 1000)]
-    volume_peer_uid: u32,
+    /// Host UID to give the media volume, by default Android's system_server,
+    /// which hands SystemUI the socket.
+    #[arg(long)]
+    volume_peer_uid: Option<u32>,
     /// Keep Android off the host microphone; also DROIDLOOM_AUDIO_CAPTURE=0.
     /// Otherwise Android's own per-app microphone permission decides.
     #[arg(long)]
@@ -43,16 +45,18 @@ struct Arguments {
     capture_sink: bool,
 }
 
+/// The host UID to serve now: `uid`, or the one Android's user `android` has.
+fn peer(uid: Option<u32>, android: u32) -> u32 {
+    uid.unwrap_or_else(|| AndroidIds::of_cell().host(android))
+}
+
 fn run(arguments: Arguments) -> io::Result<()> {
     // SAFETY: credential query has no side effects.
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
         return Err(io::Error::other("audio must run as the host user"));
     }
-    check_peer_uid_mapping(
-        &std::fs::read_to_string("/proc/self/uid_map")?,
-        arguments.peer_uid,
-    )?;
+    check_visible(&[peer(arguments.peer_uid, aid::AUDIOSERVER)])?;
     let parent = arguments
         .socket
         .parent()
@@ -117,17 +121,14 @@ fn run(arguments: Arguments) -> io::Result<()> {
         std::fs::set_permissions(&arguments.socket, std::fs::Permissions::from_mode(0o666))?;
     }
     if let Some(listener) = volume {
-        check_peer_uid_mapping(
-            &std::fs::read_to_string("/proc/self/uid_map")?,
-            arguments.volume_peer_uid,
-        )?;
+        check_visible(&[peer(arguments.volume_peer_uid, aid::SYSTEM)])?;
         let (peer_uid, remote) = (arguments.volume_peer_uid, arguments.remote.clone());
         std::thread::Builder::new()
             .name("volume".into())
             .spawn(move || serve_volumes(&listener, peer_uid, remote.as_deref()))?;
     }
     let options = Options {
-        peer_uid: arguments.peer_uid,
+        peer_uid: 0,
         allow_capture: !arguments.deny_capture
             && std::env::var("DROIDLOOM_AUDIO_CAPTURE").as_deref() != Ok("0"),
         target: arguments.target,
@@ -145,7 +146,10 @@ fn run(arguments: Arguments) -> io::Result<()> {
             clients.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
-        let options = options.clone();
+        let options = Options {
+            peer_uid: peer(arguments.peer_uid, aid::AUDIOSERVER),
+            ..options.clone()
+        };
         let clients = Arc::clone(&clients);
         std::thread::spawn(move || {
             let result = serve_connection(socket, &options);
@@ -160,7 +164,7 @@ fn run(arguments: Arguments) -> io::Result<()> {
 }
 
 /// Serves Android's media volume, one SystemUI connection at a time.
-fn serve_volumes(listener: &SeqPacketListener, peer_uid: u32, remote: Option<&str>) {
+fn serve_volumes(listener: &SeqPacketListener, peer_uid: Option<u32>, remote: Option<&str>) {
     loop {
         let socket = match listener.accept() {
             Ok(socket) => socket,
@@ -170,7 +174,7 @@ fn serve_volumes(listener: &SeqPacketListener, peer_uid: u32, remote: Option<&st
                 return;
             }
         };
-        if !peer_is(&socket, peer_uid) {
+        if !peer_is(&socket, peer(peer_uid, aid::SYSTEM)) {
             continue;
         }
         if let Err(error) = serve_volume(socket, remote) {
@@ -213,52 +217,9 @@ fn bound_path(fd: &OwnedFd) -> io::Result<PathBuf> {
     Ok(Path::new(std::ffi::OsStr::from_bytes(&path)).to_path_buf())
 }
 
-fn check_peer_uid_mapping(mapping: &str, peer_uid: u32) -> io::Result<()> {
-    for line in mapping.lines() {
-        let fields = line
-            .split_whitespace()
-            .map(str::parse::<u32>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| io::Error::other("invalid audio broker UID mapping"))?;
-        if fields.len() != 3 {
-            return Err(io::Error::other("invalid audio broker UID mapping"));
-        }
-        if peer_uid
-            .checked_sub(fields[0])
-            .is_some_and(|offset| offset < fields[2])
-        {
-            return Ok(());
-        }
-    }
-    Err(io::Error::other(format!(
-        "Android peer UID {peer_uid} is not mapped in the audio broker's user namespace; \
-         remove filesystem/user namespacing from its user service"
-    )))
-}
-
 fn main() {
     if let Err(error) = run(Arguments::parse()) {
         eprintln!("droidloom-audio: {error}");
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::check_peer_uid_mapping;
-
-    #[test]
-    fn cross_uid_endpoint_requires_a_visible_peer_uid() {
-        assert!(check_peer_uid_mapping("0 0 4294967295\n", 1041).is_ok());
-        assert!(check_peer_uid_mapping("1000 1000 1\n", 1041).is_err());
-        assert!(check_peer_uid_mapping("1000 1000 1\n1041 1041 1\n", 1041).is_ok());
-        assert!(check_peer_uid_mapping("1041 1041 1\n", 1042).is_err());
-    }
-
-    #[test]
-    fn malformed_uid_mappings_are_rejected() {
-        for mapping in ["", "1000 1000", "0 0 4294967296", "0 0 invalid"] {
-            assert!(check_peer_uid_mapping(mapping, 1041).is_err());
-        }
     }
 }
