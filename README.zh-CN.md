@@ -175,19 +175,22 @@ tmpfiles、systemd 单元、APK 文件关联和兼容软链接）。
 
 | 部分 | 提供方式 | 原因 |
 | --- | --- | --- |
-| 宿主二进制（`droidloomd`、`droidloomctl`、Wayland presenter、应用目录、音频/GPU/设备 broker、doctor 以及全部开发工具） | **从源码构建**（`nix/host-package.nix`，完整的 45 crate Cargo workspace，`Cargo.lock` 锁定）。软件包同时安装 pacman runtime 包携带的桌面集成文件：`org.droidloom.confirm-credential` polkit action 和 Denial widget-provider 条目 | 普通 Rust 代码，Nix 可以可复现地构建 |
+| 宿主二进制（`droidloomd`、`droidloomctl`、Wayland presenter、应用目录、音频/GPU/设备 broker、doctor 以及全部开发工具） | **从源码构建**（`nix/host-package.nix`，完整的 45 crate Cargo workspace，`Cargo.lock` 锁定）。软件包同时安装 pacman runtime 包携带的桌面集成文件：两个 polkit action（`org.droidloom.confirm-credential`、`org.droidloom.setup`）、Denial widget-provider 条目、“Android”桌面目录与 applications 菜单 | 普通 Rust 代码，Nix 可以可复现地构建 |
 | Android 系统分区（`system.img`、`system_ext.img`、`product.img`） | **锁定预构建**的发布包（`nix/prebuilt-packages.nix`） | 上游本身也把它们当作锁定的 AOSP CI 产物使用（`android/manifest/source-lock*.json`）；重建 vendor 分区需要一次锁定版本的 AOSP 17 Soong 构建（227 个稀疏项目、自有工具链、约 120 GiB 磁盘、数小时构建） |
 | Android 组件（打过补丁的 SurfaceFlinger、Composer、各 HAL、SystemUI、输入法、native bridge） | **锁定预构建**（在发布版 image 包内，构建时校验） | 与上一条相同的流水线 |
 | Android 数据 | **不打包** —— 运行时在宿主文件系统的 `/var/lib/droidloom` 下创建 | 上游设计如此：没有可写磁盘镜像 |
 | Droidloom 自己的窗口（`droidloom-gui`，release 68） | **从源码构建**（`nix/gui-package.nix`，独立的 `gui/` workspace，从 `gui/SOURCE_LOCK.json` 锁定的提交拉取 `denial-apps` 与 `gpui`）。安装 `droidloom-gui`、`org.droidloom.Droidloom.desktop` 和 `SOURCE_LOCK.json` | Nix 复现 `gui/tool` 的相邻检出布局，git 依赖由 `gui/Cargo.lock` 锁定，构建时无需网络 |
+| 可选服务附加包（`droidloom-gapps`、`droidloom-microg`） | **锁定预构建**（`pkgs.droidloom-gapps` / `pkgs.droidloom-microg`）；从上游发布包中提取附加目录 | 来自锁定 LiteGapps / microG 发布的不透明 vendor 分区镜像；上游以自带版本的软件包形式发布 |
+| DMA-BUF system heap（`droidloom-dma-heap`） | **从源码构建**，针对 `boot.kernelPackages`（`packaging/nixos/dma-heap.nix`，来自上游 NixOS 模块） | NVIDIA GPU 需要 NixOS 内核缺少的 system heap；上游正是为此提供了内核模块源码 |
 
 每个产物都有哈希锁定：
 
 - `nix/droidloom-packages.json` 里的 pacman 发布包（用
-  `nix/update-prebuilt-hashes.sh` 重新生成），每个组件固定在使用 Droidloom 当前
-  为它发布的版本上——image 和 runtime 跟随发布版本，base 分区则停留在它最后一次
-  重建的版本（Droidloom 并不会每次发布都重新打包它们，上游自己的 NixOS 打包也是
-  这样锁定的），
+  `nix/update-prebuilt-hashes.sh` 重新生成），六个组件（`runtime`、`image`、
+  `base`、`gui`、`gapps`、`microg`）各自固定在使用 Droidloom 当前为它发布的版本
+  上——image 和 runtime 跟随发布版本，base 分区则停留在它最后一次重建的版本
+  （Droidloom 并不会每次发布都重新打包它们，上游自己的 NixOS 打包也是这样锁定的），
+  附加包则使用各自的上游版本，
 - 三个 base 分区在构建时按 Droidloom 在 `base.json` 清单里公布的哈希再次校验，
 - 上游源码树由本仓库的 git 历史锁定。
 
@@ -248,8 +251,9 @@ $ droidloomctl launch com.android.settings
 | `services.droidloom.renderNode` | `/dev/dri/renderD128` | 暴露给 Android 的唯一 DRM render node |
 | `services.droidloom.graphicsBackend` | `"drm"` | `drm`、`drm_dma_heap`、`kgsl_dma_heap` 或 `forwarding`（NVIDIA） |
 | `services.droidloom.gpu` | `null` | 被转发 GPU 的 PCI 地址；`forwarding` 时必填 |
-| `services.droidloom.gapps` | `null` | Google 应用附加树（来自上游 `droidloom-gapps` 工具）。只能加入从未启动过 Android 数据的 cell；与 `microg` 互斥 |
-| `services.droidloom.microg` | `null` | microG 附加树（来自 `droidloom-gapps build-microg`），与 `gapps` 互斥，同样要求全新的 Android 数据 |
+| `services.droidloom.gapps` | `null` | Google 应用附加树——设为 `pkgs.droidloom-gapps` 以使用锁定的发布附加包，或传入上游 `droidloom-gapps` 工具生成的目录。只能加入从未启动过 Android 数据的 cell；与 `microg` 互斥 |
+| `services.droidloom.microg` | `null` | microG 附加树——设为 `pkgs.droidloom-microg` 以使用锁定的发布附加包，或传入 `droidloom-gapps build-microg` 生成的目录。与 `gapps` 互斥，同样要求全新的 Android 数据 |
+| `services.droidloom.dmaHeap` | 选中 NVIDIA 驱动时为 `true` | 为 NVIDIA GPU 构建并加载 DMA-BUF system heap 内核模块（`packaging/nixos/dma-heap.nix`，针对 `boot.kernelPackages`）；开启时 `boot.kernelModules` 不再请求内核内置的 `system_heap` |
 | `services.droidloom.isolatedRoot` | `false` | 让 Android 的 root 成为宿主上的普通用户（release 75 的 `isolated_root`）。需要 Linux 6.9+ 且内核支持 BPF fs 委派，数据文件系统需支持 idmapped mount |
 | `services.droidloom.hostContacts` | `false` | 让 Android 使用宿主的 vCard 联系人（release 75 的 `host_contacts`），从 `$XDG_DATA_HOME/contacts` 或 `$HOME/.local/share/contacts` 读取 |
 | `services.droidloom.autoStart` | `false` | 把会话链接进 `graphical-session.target` |
@@ -287,7 +291,7 @@ $ droidloomctl launch com.android.settings
 `/etc/polkit-1/rules.d/49-droidloom.rules` 只授权配置中的桌面用户启停
 `droidloomd.service`（供用户单元的 `ExecStartPre`/`ExecStopPost` 使用）。
 
-宿主软件包还像 pacman runtime 包一样安装两个系统级文件：
+宿主软件包还像 pacman runtime 包一样安装其余桌面集成文件：
 
 - `share/polkit-1/actions/org.droidloom.confirm-credential.policy`（release 74）：
   当 Android 要求确认设备凭证、而桌面没有 Denial 的 sheet 时，supervisor 以
@@ -295,11 +299,19 @@ $ droidloomctl launch com.android.settings
   会失败，Android 保持锁定；有了它，会话里的 polkit agent 会要求用户输入自己的
   密码。纯 wlroots 合成器若没运行 polkit agent 就不会弹框——请自行运行一个（例
   如 `polkit_gnome`），或从 Denial 打开 Droidloom。
+- `share/polkit-1/actions/org.droidloom.setup.policy`：setup 任务的 polkit
+  action，其中 `org.freedesktop.policykit.exec.path` 被改写成 store 里的
+  `droidloom-package-helper`。
 - `share/denial/widget-providers/droidloom/provider.json`（release 68）：Denial
   widget-provider 条目。其中的 `exec` 会被改写成 store 里的
   `droidloom-wayland`（pacman 包指向 `/usr/bin`）。模块设置
   `environment.pathsToLink = [ "/share/denial" ]`，让它出现在
   `/run/current-system/sw/share/denial/widget-providers/`。
+- `share/desktop-directories/droidloom.directory` 与
+  `etc/xdg/menus/applications-merged/droidloom.menu`：“Android”桌面分类以及把
+  Droidloom 的 Android 应用归到该分类下的 XDG 菜单。模块把菜单安装到
+  `/etc/xdg/menus/applications-merged/`，并把 `/share/desktop-directories` 链接进
+  系统 profile。
 
 模块**有意不**创建 `/usr/share/droidloom/package.json`（pacman 安装标记）。它的
 缺失让 `droidloomctl` 进入上游的“源码安装”模式：完全跳过 pacman helper，直接驱
@@ -410,6 +422,13 @@ $ droidloomctl status | logs | crashes | dpi | window-mode | backup | stop
   端，从 `gui/` workspace 针对 `gui/SOURCE_LOCK.json` 锁定的 gpui 与 denial-apps
   提交构建。与 pacman 安装一样，当系统安装了 braun 来提供摄像头时，Webcams 开关会
   隐藏（这里没有 braun，因此开关可用）。
+- 可选 Google 应用 / microG 附加包分别作为 `pkgs.droidloom-gapps` 和
+  `pkgs.droidloom-microg` 提供（来自本 flake 的 overlay）。在 cell 首次启动前设置
+  `services.droidloom.gapps = pkgs.droidloom-gapps;`（或 `.microg`）即可；二者都会
+  替换 Android 的服务附加分区镜像，且互斥。
+- 在 NVIDIA GPU 上，`services.droidloom.dmaHeap`（选中 NVIDIA 视频驱动时默认开启）
+  会针对当前配置的内核构建并加载上游的 DMA-BUF system heap 内核模块；否则直接加载
+  内核内置的 `system_heap`。
 
 ### 更新预构建包的锁定
 
@@ -429,7 +448,10 @@ runtime 不一致时它会给出警告，所以在把本树前进到新发布版
 ```console
 $ nix develop          # Rust 工具链 + 构建期原生依赖
 $ nix build .#droidloom
+$ nix build .#droidloom-gui
 $ nix build .#droidloom-android
+$ nix build .#droidloom-gapps .#droidloom-microg
+$ nix build .#droidloom-dma-heap
 $ nix flake check
 ```
 

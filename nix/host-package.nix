@@ -76,15 +76,27 @@ rustPlatform.buildRustPackage {
   # - the polkit action the supervisor asks for when Android wants the device
   #   credential confirmed and the desktop has no Denial sheet (release 74);
   #   polkitd reads it from the system profile's share/polkit-1/actions,
+  # - the setup polkit action and its exec annotation, rewritten to the store's
+  #   droidloom-package-helper,
   # - the Denial widget provider entry, whose exec points at the presenter
-  #   instead of the pacman package's /usr/bin (release 68).
+  #   instead of the pacman package's /usr/bin (release 68),
+  # - the "Android" XDG desktop-directory entry and the applications menu
+  #   that groups Droidloom's Android apps under it.
   postInstall = ''
     install -Dm644 packaging/org.droidloom.confirm-credential.policy \
       "$out/share/polkit-1/actions/org.droidloom.confirm-credential.policy"
+    install -Dm644 packaging/arch/org.droidloom.setup.policy \
+      "$out/share/polkit-1/actions/org.droidloom.setup.policy"
+    sed -i "s|/usr/lib/droidloom/droidloom-package-helper|$out/bin/droidloom-package-helper|g" \
+      "$out/share/polkit-1/actions/org.droidloom.setup.policy"
     install -Dm644 packaging/arch/droidloom-widget-provider.json \
       "$out/share/denial/widget-providers/droidloom/provider.json"
     sed -i "s|/usr/bin/|$out/bin/|g" \
       "$out/share/denial/widget-providers/droidloom/provider.json"
+    install -Dm644 packaging/arch/droidloom.directory \
+      "$out/share/desktop-directories/droidloom.directory"
+    install -Dm644 packaging/arch/droidloom.menu \
+      "$out/etc/xdg/menus/applications-merged/droidloom.menu"
   '';
 
   meta = {

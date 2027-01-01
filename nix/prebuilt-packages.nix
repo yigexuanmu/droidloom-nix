@@ -56,7 +56,24 @@ let
       nativeBuildInputs = [ zstd ];
     } ''
       mkdir -p "$out"
-      tar -I zstd -xf "$src" -C "$out"
+      tar -I zstd -xf "$src" -C "$out" --no-same-owner --no-same-permissions
+    '';
+
+  # The optional add-on packages carry usr/lib/droidloom/addons/<name>/
+  # (manifest.json and images/), which is exactly what CellSpec.gapps_dir
+  # expects; strip the prefix so the derivation itself is an add-on tree.
+  extractAddon =
+    name:
+    runCommand "droidloom-${name}-${versionOf name}" {
+      src = fetchPackage name;
+      nativeBuildInputs = [ zstd ];
+    } ''
+      mkdir -p "$out"
+      tar -I zstd -xf "$src" -C "$out" --no-same-owner --no-same-permissions \
+        --strip-components=5 "usr/lib/droidloom/addons/${name}"
+      chmod -R u+w "$out"
+      test -f "$out/manifest.json"
+      test -d "$out/images"
     '';
 
   # The activated tree mirrors the upstream install layout:
@@ -105,5 +122,7 @@ assert lib.assertMsg (builtins.hasAttr arch info.architectures)
   base = extractPackage { component = "base"; };
   image = extractPackage { component = "image"; };
   runtime = extractPackage { component = "runtime"; };
+  gapps = extractAddon "gapps";
+  microg = extractAddon "microg";
   inherit activated;
 }

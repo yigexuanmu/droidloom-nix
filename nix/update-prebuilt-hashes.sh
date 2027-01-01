@@ -10,11 +10,11 @@ hashes match the published artifacts:
 Versions and hashes come from the pacman repository database Droidloom
 publishes per architecture (droidloom/{arch}/droidloom.db). The database
 names one package per component, so every component keeps the version
-Droidloom currently ships: the image and runtime follow the release, and the
-base partitions stay at their last rebuild, which is what upstream's own
-NixOS packaging pins too. The database also carries the SHA-256 pacman
-verifies after download, so this needs a few kilobytes instead of the two
-gigabytes of packages.
+Droidloom currently ships: the image, runtime and GUI follow the release,
+the base partitions stay at their last rebuild, and the optional gapps and
+microG add-ons have their own upstream versions. The database also carries
+the SHA-256 pacman verifies after download, so this needs a few kilobytes
+instead of the gigabytes of packages.
 
 The three base partitions are re-verified at build time against the hashes
 in the published base.json manifests, so those are copied from there.
@@ -35,7 +35,7 @@ from pathlib import Path
 PAGES_BASE_URL = "https://denialwm.github.io/droidloom"
 PACKAGE_BASE_URL = "https://github.com/denialwm/droidloom/releases/download/packages"
 ARCHITECTURES = ("x86_64", "aarch64")
-COMPONENTS = ("runtime", "image", "base")
+COMPONENTS = ("runtime", "image", "base", "gui", "gapps", "microg")
 PACKAGE_NAMES = {f"droidloom-{component}": component for component in COMPONENTS}
 
 
@@ -160,8 +160,8 @@ def main() -> int:
             "https://github.com/denialwm/droidloom/releases/download/packages. "
             "Each component keeps the version Droidloom publishes for it: the "
             "base partitions change far less often than the image and runtime, "
-            "so they stay at their last rebuild. Regenerate with "
-            "nix/update-prebuilt-hashes.sh."
+            "and the gapps/microG add-ons have their own upstream versions. "
+            "Regenerate with nix/update-prebuilt-hashes.sh."
         ),
         "architectures": architectures,
     }

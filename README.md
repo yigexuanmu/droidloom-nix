@@ -234,20 +234,23 @@ file association, and compat symlinks).
 
 | Part | How it is provided | Why |
 | --- | --- | --- |
-| Host binaries (`droidloomd`, `droidloomctl`, the Wayland presenter, the application catalog, the audio/GPU/device brokers, the doctor, and all developer tools) | **Built from source** (`nix/host-package.nix`, the full 45-crate Cargo workspace, `Cargo.lock` pinned). The package also installs the desktop integration files the pacman runtime package ships: the `org.droidloom.confirm-credential` polkit action and the Denial widget-provider entry | Ordinary Rust; Nix builds it reproducibly |
+| Host binaries (`droidloomd`, `droidloomctl`, the Wayland presenter, the application catalog, the audio/GPU/device brokers, the doctor, and all developer tools) | **Built from source** (`nix/host-package.nix`, the full 45-crate Cargo workspace, `Cargo.lock` pinned). The package also installs the desktop integration files the pacman runtime package ships: both polkit actions (`org.droidloom.confirm-credential`, `org.droidloom.setup`), the Denial widget-provider entry, the "Android" desktop directory and the applications menu | Ordinary Rust; Nix builds it reproducibly |
 | Android system partitions (`system.img`, `system_ext.img`, `product.img`) | **Pinned prebuilt** release packages (`nix/prebuilt-packages.nix`) | Upstream itself consumes these as pinned AOSP CI artifacts (`android/manifest/source-lock*.json`), and rebuilding the vendor partition requires a pinned AOSP 17 Soong build (227 sparse projects, its own toolchains, ~120 GiB disk, multi-hour builds) |
 | Android components (patched SurfaceFlinger, Composer, HALs, SystemUI, IME, native bridge) | **Pinned prebuilt** (inside the release image package, verified at build time) | Same pipeline as above |
 | Android data | **Not packaged** — created on the host filesystem under `/var/lib/droidloom` at runtime | Upstream design: no writable disk images |
 | Droidloom's window (`droidloom-gui`, release 68) | **Built from source** (`nix/gui-package.nix`, the separate `gui/` workspace, with `denial-apps` and `gpui` fetched at the commits `gui/SOURCE_LOCK.json` pins). Installs `droidloom-gui`, `org.droidloom.Droidloom.desktop`, and `SOURCE_LOCK.json` | Nix reproduces the sibling-checkout layout `gui/tool` builds in, from `gui/Cargo.lock` pinned git dependencies; no network is needed during the build |
+| Optional service add-ons (`droidloom-gapps`, `droidloom-microg`) | **Pinned prebuilt** (`pkgs.droidloom-gapps` / `pkgs.droidloom-microg`); the add-on directory is extracted from upstream's release package | Opaque vendor partition images built from pinned LiteGapps / microG releases; upstream publishes them as packages with their own versions |
+| DMA-BUF system heap (`droidloom-dma-heap`) | **Built from source** against `boot.kernelPackages` (`packaging/nixos/dma-heap.nix`, upstream's NixOS module) | NVIDIA GPUs need the system heap the NixOS kernel leaves out; upstream ships the kernel module source for exactly this case |
 
 Every artifact is hash-pinned:
 
 - the pacman release packages in `nix/droidloom-packages.json` (regenerate
-  with `nix/update-prebuilt-hashes.sh`), each component at the version
+  with `nix/update-prebuilt-hashes.sh`), each of the six components
+  (`runtime`, `image`, `base`, `gui`, `gapps`, `microg`) at the version
   Droidloom currently publishes for it — the image and runtime follow the
   release, the base partitions stay at their last rebuild (Droidloom does
   not republish them with every release, and upstream's own NixOS packaging
-  pins them the same way),
+  pins them the same way), and the add-ons carry their own upstream versions,
 - the three base partitions are re-verified inside the build against the
   hashes Droidloom publishes in its `base.json` manifest,
 - the upstream source tree is pinned by this repository's git history.
@@ -311,8 +314,9 @@ once the presenter is live.
 | `services.droidloom.renderNode` | `/dev/dri/renderD128` | The only DRM render node exposed to Android |
 | `services.droidloom.graphicsBackend` | `"drm"` | `drm`, `drm_dma_heap`, `kgsl_dma_heap`, or `forwarding` (NVIDIA) |
 | `services.droidloom.gpu` | `null` | PCI address of the forwarded GPU; required for `forwarding` |
-| `services.droidloom.gapps` | `null` | Google apps add-on tree (from the upstream `droidloom-gapps` tool). May only join a cell whose Android data has never booted; mutually exclusive with `microg` |
-| `services.droidloom.microg` | `null` | microG add-on tree (from `droidloom-gapps build-microg`), mutually exclusive with `gapps`. Also requires fresh Android data |
+| `services.droidloom.gapps` | `null` | Google apps add-on tree — set to `pkgs.droidloom-gapps` for the pinned release add-on, or use a tree from the upstream `droidloom-gapps` tool. May only join a cell whose Android data has never booted; mutually exclusive with `microg` |
+| `services.droidloom.microg` | `null` | microG add-on tree — set to `pkgs.droidloom-microg` for the pinned release add-on, or use `droidloom-gapps build-microg`. Mutually exclusive with `gapps`; also requires fresh Android data |
+| `services.droidloom.dmaHeap` | `true` when the NVIDIA driver is selected | Build and load the DMA-BUF system heap kernel module for NVIDIA GPUs (`packaging/nixos/dma-heap.nix`, against `boot.kernelPackages`); when enabled, `boot.kernelModules` does not request the in-tree `system_heap` |
 | `services.droidloom.isolatedRoot` | `false` | Make Android's root an ordinary host user (`isolated_root` in `cell.json`, release 75). Needs Linux 6.9+ with BPF fs delegation and an idmapped-mount-capable data filesystem |
 | `services.droidloom.hostContacts` | `false` | Give Android the host's vCard contacts (`host_contacts` in `cell.json`, release 75), read from `$XDG_DATA_HOME/contacts` or `$HOME/.local/share/contacts` |
 | `services.droidloom.autoStart` | `false` | Link the session into `graphical-session.target` |
@@ -355,8 +359,8 @@ GPU server.
 desktop user to start and stop `droidloomd.service` (used by the user
 unit's `ExecStartPre`/`ExecStopPost`).
 
-The host package installs two more system-wide files, as the pacman runtime
-package does:
+The host package installs the rest of the pacman runtime package's desktop
+integration files:
 
 - `share/polkit-1/actions/org.droidloom.confirm-credential.policy` (release
   74): the polkit action `org.droidloom.confirm-credential` the supervisor
@@ -366,11 +370,19 @@ package does:
   user's own password. On a bare wlroots compositor without a polkit agent
   no dialog appears — run one (for example `polkit_gnome`) or open Droidloom
   from Denial.
+- `share/polkit-1/actions/org.droidloom.setup.policy`: the polkit action for
+  setup tasks, with its `org.freedesktop.policykit.exec.path` rewritten to the
+  store's `droidloom-package-helper`.
 - `share/denial/widget-providers/droidloom/provider.json` (release 68): the
   Denial widget-provider entry. Its `exec` is rewritten to the store's
   `droidloom-wayland` (the pacman package points it at `/usr/bin`). The
   module adds `environment.pathsToLink = [ "/share/denial" ]` so it lands in
   `/run/current-system/sw/share/denial/widget-providers/`.
+- `share/desktop-directories/droidloom.directory` and
+  `etc/xdg/menus/applications-merged/droidloom.menu`: the "Android" desktop
+  category and the XDG menu grouping Droidloom's Android apps under it. The
+  module installs the menu into `/etc/xdg/menus/applications-merged/` and links
+  `/share/desktop-directories` into the system profile.
 
 On purpose, the module does **not** create `/usr/share/droidloom/package.json`
 (the pacman-ownership marker). Its absence puts `droidloomctl` into the
@@ -501,6 +513,15 @@ upstream `systemctl --user enable droidloom.service`.
   against the gpui and denial-apps commits `gui/SOURCE_LOCK.json` pins. As on
   the pacman installation, its Webcams switch is hidden when braun serves the
   cameras (not installed here, so the switch is available).
+- Optional Google apps / microG add-ons are available as `pkgs.droidloom-gapps`
+  and `pkgs.droidloom-microg` (from this flake's overlay). Set
+  `services.droidloom.gapps = pkgs.droidloom-gapps;` (or `.microg`) before the
+  cell's first start; both replace Android's service add-on images and are
+  mutually exclusive.
+- On NVIDIA GPUs, `services.droidloom.dmaHeap` (on by default with the NVIDIA
+  video driver) builds and loads upstream's DMA-BUF system heap kernel module
+  against the configured kernel; otherwise the in-tree `system_heap` module is
+  used directly.
 
 ### Updating the prebuilt package pins
 
@@ -521,7 +542,10 @@ new release. Review the diff of `nix/droidloom-packages.json`, then rebuild.
 ```console
 $ nix develop          # Rust toolchain + the build-time native dependencies
 $ nix build .#droidloom
+$ nix build .#droidloom-gui
 $ nix build .#droidloom-android
+$ nix build .#droidloom-gapps .#droidloom-microg
+$ nix build .#droidloom-dma-heap
 $ nix flake check
 ```
 

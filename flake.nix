@@ -70,6 +70,9 @@
           droidloom = self.packages.${final.system}.droidloom;
           droidloom-android = self.packages.${final.system}.droidloom-android;
           droidloom-gui = self.packages.${final.system}.droidloom-gui;
+          droidloom-gapps = self.packages.${final.system}.droidloom-gapps;
+          droidloom-microg = self.packages.${final.system}.droidloom-microg;
+          droidloom-dma-heap = final.linuxPackages.callPackage ./packaging/nixos/dma-heap.nix { };
         };
 
       packages = forAllSystems (
@@ -110,6 +113,17 @@
           # upstream base package (system/system_ext/product partitions),
           # with partition hashes verified against the published base.json.
           droidloom-android = prebuilt.activated;
+
+          # Optional service add-ons (Google apps or microG), mutually
+          # exclusive, usable as services.droidloom.gapps / .microg.
+          droidloom-gapps = prebuilt.gapps;
+          droidloom-microg = prebuilt.microg;
+
+          # The DMA-BUF system heap kernel module NVIDIA GPUs need, built
+          # from the kernel's own sources (packaging/nixos/dma-heap.nix).
+          # NixOS users should normally let the module build it against
+          # boot.kernelPackages rather than use this default-kernel build.
+          droidloom-dma-heap = pkgs.linuxPackages.callPackage ./packaging/nixos/dma-heap.nix { };
 
           default = host;
         }

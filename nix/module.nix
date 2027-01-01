@@ -15,9 +15,10 @@
 #     requires root-owned ancestors without group/other write bits, and
 #     host_storage::validate requires direct data/ and metadata/ directories)
 #   - the desktop integration files the host package lays out for the pacman
-#     runtime package: the org.droidloom.confirm-credential polkit action and
-#     the Denial widget-provider entry under share/ (linked into the system
-#     profile by /share/polkit-1 and pathsToLink below)
+#     runtime package: the org.droidloom.confirm-credential and
+#     org.droidloom.setup polkit actions, the Denial widget-provider entry,
+#     and the "Android" XDG desktop directory and applications menu (linked
+#     into the system profile by /share/polkit-1 and pathsToLink below)
 #   - the droidloomd system service and the user session units from
 #     packaging/systemd, with ExecStart paths pointing into the store
 #   - the `droidloom-install-apk.desktop` entry from packaging/arch and its
@@ -45,6 +46,10 @@ let
   droidloom = cfg.package;
   # The activated Android tree (base partitions + vendor partition + components).
   bundle = cfg.imagePackage;
+  # The DMA-BUF system heap kernel module for NVIDIA GPUs, built against the
+  # configured kernel (upstream packaging/nixos/dma-heap.nix). Lazy: only
+  # evaluated when cfg.dmaHeap is true.
+  dmaHeap = config.boot.kernelPackages.callPackage ../packaging/nixos/dma-heap.nix { };
 
   user = config.users.users.${cfg.user};
   uidStr = toString user.uid;
@@ -538,11 +543,12 @@ in
       type = lib.types.nullOr lib.types.package;
       default = null;
       description = ''
-        Optional Google apps add-on produced by the upstream
-        droidloom-gapps tool (a directory containing manifest.json and
-        images/). Google apps can only join a cell whose Android data has
-        never booted, so enable this before the first start. Mutually
-        exclusive with `microg`.
+        Optional Google apps add-on (a directory containing manifest.json
+        and images/). `pkgs.droidloom-gapps` from this flake's overlay is the
+        pinned upstream release add-on; a tree produced by the upstream
+        droidloom-gapps tool also works. Google apps can only join a cell
+        whose Android data has never booted, so enable this before the first
+        start. Mutually exclusive with `microg`.
       '';
     };
 
@@ -550,10 +556,26 @@ in
       type = lib.types.nullOr lib.types.package;
       default = null;
       description = ''
-        Optional microG add-on produced by the upstream
-        `droidloom-gapps build-microg` tool (a directory containing
-        manifest.json and images/), mutually exclusive with `gapps`. Like Google apps,
-        it can only join a cell whose Android data has never booted.
+        Optional microG add-on (a directory containing manifest.json and
+        images/). `pkgs.droidloom-microg` from this flake's overlay is the
+        pinned upstream release add-on; a tree produced by the upstream
+        `droidloom-gapps build-microg` tool also works. Mutually exclusive
+        with `gapps`, and like Google apps it can only join a cell whose
+        Android data has never booted.
+      '';
+    };
+
+    dmaHeap = lib.mkOption {
+      type = lib.types.bool;
+      default = lib.elem "nvidia" config.services.xserver.videoDrivers;
+      defaultText = lib.literalExpression "lib.elem \"nvidia\" config.services.xserver.videoDrivers";
+      description = ''
+        Build and load the DMA-BUF system heap kernel module that NVIDIA
+        GPUs need to share buffers with Android (upstream
+        packaging/nixos/dma-heap.nix, built against boot.kernelPackages).
+        Enabled by default when the NVIDIA video driver is selected, as in
+        upstream's NixOS module. When enabled, `boot.kernelModules` does not
+        request the in-tree `system_heap` module instead.
       '';
     };
 
@@ -634,7 +656,10 @@ in
     # share/denial (release 68); link it into the system profile's share so
     # Denial's widget picker finds it next to the other providers. polkit's
     # /share/polkit-1 is linked by the polkit module itself.
-    environment.pathsToLink = [ "/share/denial" ];
+    environment.pathsToLink = [
+      "/share/denial"
+      "/share/desktop-directories"
+    ];
 
     # Double-clicking an .apk installs it, as on the pacman installation. The
     # key is a per-mime default so a configuration that prefers another APK
@@ -653,7 +678,7 @@ in
     # and nothing autoloads it), and the cell opens the device as the
     # desktop user, so load it at boot and make it group-accessible.
     boot.kernelModules = lib.mkIf
-      (lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
+      (!cfg.dmaHeap && lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
       [ "system_heap" ];
     services.udev.extraRules =
       ''
@@ -663,10 +688,24 @@ in
         SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="*/lib/droidloom/*|*.apex", ENV{UDISKS_IGNORE}="1"
       ''
       + lib.optionalString
-        (lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
+        (cfg.dmaHeap || lib.elem cfg.graphicsBackend [ "drm_dma_heap" "kgsl_dma_heap" "forwarding" ])
         ''
           SUBSYSTEM=="dma_heap", KERNEL=="system", MODE="0660", GROUP="video"
         '';
+
+    # The NixOS kernel leaves out the DMA-BUF system heap NVIDIA GPUs need.
+    # Upstream ships the module source for that case; insmod it on demand
+    # before droidloomd starts, as upstream's packaging/nixos/module.nix does.
+    systemd.services.droidloom-dma-heap = lib.mkIf cfg.dmaHeap {
+      description = "Buffers NVIDIA GPUs share with Android";
+      wantedBy = [ "droidloomd.service" ];
+      before = [ "droidloomd.service" ];
+      unitConfig.ConditionPathExists = "!/dev/dma_heap/system";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.kmod}/bin/insmod ${dmaHeap}/droidloom_dma_heap.ko";
+      };
+    };
 
     assertions = [
       {
@@ -719,6 +758,13 @@ in
       };
       "polkit-1/rules.d/49-droidloom.rules" = {
         text = polkitRule;
+        mode = "0644";
+      };
+      # The XDG menu that groups Droidloom's Android apps under the "Android"
+      # desktop directory (packaging/arch/droidloom.menu); NixOS builds /etc/xdg
+      # itself, so a package's etc/ tree is not linked into it automatically.
+      "xdg/menus/applications-merged/droidloom.menu" = {
+        source = "${droidloom}/etc/xdg/menus/applications-merged/droidloom.menu";
         mode = "0644";
       };
     };
