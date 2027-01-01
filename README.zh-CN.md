@@ -253,7 +253,7 @@ $ droidloomctl launch com.android.settings
 | `services.droidloom.gpu` | `null` | 被转发 GPU 的 PCI 地址；`forwarding` 时必填 |
 | `services.droidloom.gapps` | `null` | Google 应用附加树——设为 `pkgs.droidloom-gapps` 以使用锁定的发布附加包，或传入上游 `droidloom-gapps` 工具生成的目录。只能加入从未启动过 Android 数据的 cell；与 `microg` 互斥 |
 | `services.droidloom.microg` | `null` | microG 附加树——设为 `pkgs.droidloom-microg` 以使用锁定的发布附加包，或传入 `droidloom-gapps build-microg` 生成的目录。与 `gapps` 互斥，同样要求全新的 Android 数据 |
-| `services.droidloom.dmaHeap` | 选中 NVIDIA 驱动时为 `true` | 为 NVIDIA GPU 构建并加载 DMA-BUF system heap 内核模块（`packaging/nixos/dma-heap.nix`，针对 `boot.kernelPackages`）；开启时 `boot.kernelModules` 不再请求内核内置的 `system_heap` |
+| `services.droidloom.dmaHeap` | 选中 NVIDIA 驱动时为 `true` | 为 NVIDIA GPU 确保 `/dev/dma_heap/system` 已加载：优先加载内核自带的 `system_heap` 模块，不可用时再 insmod 针对 `boot.kernelPackages` 从 `packaging/nixos/dma-heap.nix` 构建的模块；开启时 `boot.kernelModules` 不再请求内核内置的 `system_heap` |
 | `services.droidloom.isolatedRoot` | `false` | 让 Android 的 root 成为宿主上的普通用户（release 75 的 `isolated_root`）。需要 Linux 6.9+ 且内核支持 BPF fs 委派，数据文件系统需支持 idmapped mount |
 | `services.droidloom.hostContacts` | `false` | 让 Android 使用宿主的 vCard 联系人（release 75 的 `host_contacts`），从 `$XDG_DATA_HOME/contacts` 或 `$HOME/.local/share/contacts` 读取 |
 | `services.droidloom.autoStart` | `false` | 把会话链接进 `graphical-session.target` |
@@ -427,8 +427,10 @@ $ droidloomctl status | logs | crashes | dpi | window-mode | backup | stop
   `services.droidloom.gapps = pkgs.droidloom-gapps;`（或 `.microg`）即可；二者都会
   替换 Android 的服务附加分区镜像，且互斥。
 - 在 NVIDIA GPU 上，`services.droidloom.dmaHeap`（选中 NVIDIA 视频驱动时默认开启）
-  会针对当前配置的内核构建并加载上游的 DMA-BUF system heap 内核模块；否则直接加载
-  内核内置的 `system_heap`。
+  会在 Droidloom 启动前确保 `/dev/dma_heap/system` 存在：优先加载内核自带的
+  `system_heap` 模块（例如 `CONFIG_DMABUF_HEAPS_SYSTEM=m` 的 cachyos 内核），不可用
+  时再 insmod 针对当前内核构建的上游 DMA-BUF system heap 模块；`dmaHeap` 关闭时则由
+  `boot.kernelModules` 直接请求 `system_heap`。
 
 ### 更新预构建包的锁定
 

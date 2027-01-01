@@ -693,9 +693,12 @@ in
           SUBSYSTEM=="dma_heap", KERNEL=="system", MODE="0660", GROUP="video"
         '';
 
-    # The NixOS kernel leaves out the DMA-BUF system heap NVIDIA GPUs need.
-    # Upstream ships the module source for that case; insmod it on demand
-    # before droidloomd starts, as upstream's packaging/nixos/module.nix does.
+    # The NixOS kernel may leave out the DMA-BUF system heap NVIDIA GPUs need.
+    # Prefer the kernel's own system_heap module when it is available (for
+    # example cachyos kernels with CONFIG_DMABUF_HEAPS_SYSTEM=m), since it is
+    # signed and matched to the booted kernel; otherwise fall back to insmod'ing
+    # the module built from upstream's dma-heap.nix. Load it before droidloomd
+    # starts, as upstream's packaging/nixos/module.nix does.
     systemd.services.droidloom-dma-heap = lib.mkIf cfg.dmaHeap {
       description = "Buffers NVIDIA GPUs share with Android";
       wantedBy = [ "droidloomd.service" ];
@@ -703,7 +706,13 @@ in
       unitConfig.ConditionPathExists = "!/dev/dma_heap/system";
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${pkgs.kmod}/bin/insmod ${dmaHeap}/droidloom_dma_heap.ko";
+        ExecStart = "${pkgs.writeShellScript "droidloom-dma-heap.sh" ''
+          set -e
+          if ${pkgs.kmod}/bin/modprobe -n -v system_heap >/dev/null 2>&1; then
+            exec ${pkgs.kmod}/bin/modprobe system_heap
+          fi
+          exec ${pkgs.kmod}/bin/insmod ${dmaHeap}/droidloom_dma_heap.ko
+        ''}";
       };
     };
 

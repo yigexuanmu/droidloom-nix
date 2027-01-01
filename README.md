@@ -316,7 +316,7 @@ once the presenter is live.
 | `services.droidloom.gpu` | `null` | PCI address of the forwarded GPU; required for `forwarding` |
 | `services.droidloom.gapps` | `null` | Google apps add-on tree — set to `pkgs.droidloom-gapps` for the pinned release add-on, or use a tree from the upstream `droidloom-gapps` tool. May only join a cell whose Android data has never booted; mutually exclusive with `microg` |
 | `services.droidloom.microg` | `null` | microG add-on tree — set to `pkgs.droidloom-microg` for the pinned release add-on, or use `droidloom-gapps build-microg`. Mutually exclusive with `gapps`; also requires fresh Android data |
-| `services.droidloom.dmaHeap` | `true` when the NVIDIA driver is selected | Build and load the DMA-BUF system heap kernel module for NVIDIA GPUs (`packaging/nixos/dma-heap.nix`, against `boot.kernelPackages`); when enabled, `boot.kernelModules` does not request the in-tree `system_heap` |
+| `services.droidloom.dmaHeap` | `true` when the NVIDIA driver is selected | Ensure the DMA-BUF system heap (`/dev/dma_heap/system`) is loaded for NVIDIA GPUs: load the kernel's own `system_heap` module when available, otherwise insmod the module built from `packaging/nixos/dma-heap.nix` against `boot.kernelPackages`; when enabled, `boot.kernelModules` does not request the in-tree `system_heap` |
 | `services.droidloom.isolatedRoot` | `false` | Make Android's root an ordinary host user (`isolated_root` in `cell.json`, release 75). Needs Linux 6.9+ with BPF fs delegation and an idmapped-mount-capable data filesystem |
 | `services.droidloom.hostContacts` | `false` | Give Android the host's vCard contacts (`host_contacts` in `cell.json`, release 75), read from `$XDG_DATA_HOME/contacts` or `$HOME/.local/share/contacts` |
 | `services.droidloom.autoStart` | `false` | Link the session into `graphical-session.target` |
@@ -519,9 +519,12 @@ upstream `systemctl --user enable droidloom.service`.
   cell's first start; both replace Android's service add-on images and are
   mutually exclusive.
 - On NVIDIA GPUs, `services.droidloom.dmaHeap` (on by default with the NVIDIA
-  video driver) builds and loads upstream's DMA-BUF system heap kernel module
-  against the configured kernel; otherwise the in-tree `system_heap` module is
-  used directly.
+  video driver) makes sure `/dev/dma_heap/system` exists before Droidloom
+  starts: it loads the kernel's own `system_heap` module when available (for
+  example cachyos kernels with `CONFIG_DMABUF_HEAPS_SYSTEM=m`), and otherwise
+  insmods upstream's DMA-BUF system heap module built against the configured
+  kernel. When `dmaHeap` is off, `boot.kernelModules` requests `system_heap`
+  directly.
 
 ### Updating the prebuilt package pins
 
